@@ -1,4 +1,4 @@
-# QIDI Frankenstein v1.3
+# QIDI Frankenstein v1.4
 
 Research client for QIDI VIDA MER-A1 on Android/Termux. No root required. Normal modes are read-only with respect to device files.
 
@@ -77,3 +77,22 @@ python ~/frankenstein/qidi_frankenstein.py --mode report
 ```
 
 The report is saved as explorer.json in the printed local run directory. The app attempts to publish its report in Downloads via MediaStore, with a fallback to its own external files directory. It does not replace Hello. Explorer compilation, installation and report visibility are not yet verified on physical glasses.
+
+## Explorer 0.2 (experimental)
+
+Update Explorer using the existing local signing key. Version code 2; same package as 0.1. The hardware report remains available. The new buttons launch ordinary Android Settings, About Device and Developer Options through Android intents; system policy may block those activities. The app does not enable debugging or change settings automatically.
+
+EXPORT QIDI APKs copies readable base/split APK files of six selected manufacturer packages (OTA, Settings, Screen Cast, Connect Service, Client System, Launcher) into a ZIP containing a SHA-256 manifest, with a 128 MiB source budget. It does not access private application data or modify installed apps. Unreadable/oversized packages are listed as skipped. Export stays on the glasses in Download or the app's external files directory. No Internet permission.
+
+```sh
+git -C ~/frankenstein pull --ff-only && python -m py_compile ~/frankenstein/qidi_frankenstein.py && bash ~/frankenstein/build-explorer.sh
+python ~/frankenstein/qidi_frankenstein.py --mode put --source ~/frankenstein-explorer.apk --confirm-write
+```
+
+Install the new APK from the glasses settings, launch Explorer, select EXPORT QIDI APKs, and keep it open until APK EXPORT SAVED. Reconnect USB:
+
+```sh
+python ~/frankenstein/qidi_frankenstein.py --mode apks
+```
+
+The local run contains qidi-apks.zip and apk-export.json after successful validation. Large archives are read using standard MTP GetPartialObject in 1 MiB chunks; incomplete copies remain .part and are not automatically resumed. Do not commit or publicly distribute manufacturer APKs or credentials. Start analysis with the manifest. New features await compilation and physical-device validation.
