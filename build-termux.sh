@@ -15,13 +15,31 @@ mkdir -p "$out"
 work="$(mktemp -d "$out/build.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/classes"
-if command -v aapt >/dev/null; then
-    aapt package -f -M "$repo/hello/AndroidManifest.xml" -I "$jar" -F "$work/unsigned.apk"
-elif command -v aapt2 >/dev/null; then
-    aapt2 link -I "$jar" --manifest "$repo/hello/AndroidManifest.xml" -o "$work/unsigned.apk"
-else
-    echo "Missing aapt or aapt2"; exit 1
+# ECJ's android.jar deliberately has no Android resource table.
+# Use the packaging tool's platform resources or the phone's framework instead.
+packaged=0
+for platform in "${ANDROID_RES_JAR:-$PREFIX/share/aapt/android.jar}" /system/framework/framework-res.apk; do
+    [[ -r "$platform" ]] || continue
+    for tool in aapt2 aapt; do
+        command -v "$tool" >/dev/null || continue
+        rm -f "$work/unsigned.apk"
+        echo "PACKAGING: $tool with $platform"
+        if [[ "$tool" == aapt2 ]]; then
+            if aapt2 link -I "$platform" --manifest "$repo/hello/AndroidManifest.xml" -o "$work/unsigned.apk"; then
+                packaged=1; break 2
+            fi
+        else
+            if aapt package -f -M "$repo/hello/AndroidManifest.xml" -I "$platform" -F "$work/unsigned.apk"; then
+                packaged=1; break 2
+            fi
+        fi
+    done
+done
+if [[ "$packaged" != 1 ]]; then
+    echo "Packaging failed: no usable Android resource table. Set ANDROID_RES_JAR to a full SDK android.jar."
+    exit 1
 fi
+echo "PACKAGING OK"
 ecj -d "$work/classes" "$repo/hello/src/com/frankenstein/hello/MainActivity.java"
 dx --dex --output="$work/classes.dex" "$work/classes"
 (cd "$work" && zip -q unsigned.apk classes.dex)
