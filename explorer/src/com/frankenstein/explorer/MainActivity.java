@@ -201,18 +201,19 @@ public class MainActivity extends Activity {
     private String save(String name,byte[] data) throws Exception {
         Uri uri=null;
         try {
+            // API 29+ MediaStore names, expressed without newer SDK stub constants.
             ContentValues v=new ContentValues();
             v.put(MediaStore.MediaColumns.DISPLAY_NAME,name);
             v.put(MediaStore.MediaColumns.MIME_TYPE,"application/json");
-            v.put(MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);
-            v.put(MediaStore.MediaColumns.IS_PENDING,1);
-            uri=getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);
+            v.put("relative_path",Environment.DIRECTORY_DOWNLOADS);
+            v.put("is_pending",1);
+            uri=getContentResolver().insert(Uri.parse("content://media/external/downloads"),v);
             if(uri==null)throw new IllegalStateException("MediaStore insert");
             try(OutputStream o=getContentResolver().openOutputStream(uri)){
                 if(o==null)throw new IllegalStateException("openOutputStream");
                 o.write(data);
             }
-            ContentValues done=new ContentValues(); done.put(MediaStore.MediaColumns.IS_PENDING,0);
+            ContentValues done=new ContentValues(); done.put("is_pending",0);
             if(getContentResolver().update(uri,done,null,null)<1)throw new IllegalStateException("publish");
             return "Download/"+name;
         }catch(Exception e){
