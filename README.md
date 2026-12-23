@@ -42,4 +42,20 @@ python ~/frankenstein/qidi_frankenstein.py --mode inspect
 
 Reports and configuration contents stay in `~/qidi-research/`; do not commit them or publish credentials. Close other MTP apps before recovery; Android exposes one session and legacy ID 1 alone cannot identify its owner. Unknown active sessions are left alone. Default delay 0.7 seconds, adjustable with `--delay 1`.
 
-Version 1.1 config downloads were confirmed on physical glasses. New v1.2 modes are experimental and await on-device validation. Cleanup AssertionError may still appear after successful MTP closure. No direct access to system partitions, CPU registers or raw flash is provided.
+Version 1.1 config downloads and v1.2 hardware reports, text/APK uploads with read-back verification, and partial backup have been confirmed on physical glasses. Backup can still stop on MTP General Error (0x2002); inspect and compare have not been independently validated on the user's device. Cleanup AssertionError may still appear after successful MTP closure. No direct access to system partitions, CPU registers or raw flash is provided.
+
+## First native app: confirmed 2026-12-23
+
+On QIDI VIDA MER-A1, firmware `MERC2409101CN100MP0`, a locally built and signed Android APK was transferred by MTP, installed through the glasses' own Settings / App Management interface after the downloaded-app safety warning, then launched from the application menu. The display showed **HELLO FRANKENSTEIN**. No root, ADB, PC or firmware modification was needed.
+
+Reproduce on Termux (use matching, up-to-date package versions):
+
+```sh
+pkg install aapt ecj dx apksigner zip openjdk-21
+bash ~/frankenstein/build-termux.sh
+python ~/frankenstein/qidi_frankenstein.py --mode put --source ~/frankenstein-hello.apk --confirm-write
+```
+
+After `UPLOAD VERIFIED` and `SESSION CLOSED`, disconnect USB, open the glasses' app-management settings, select the downloaded APK, review the warning and approve installation of your own trusted test APK. Then open Frankenstein Hello from the app menu. The exact menu labels may vary by firmware/language. The test application requests no permissions. Camera, microphone, sensors and networking are not yet validated from custom applications. Keep the local test signing key private and retain it for subsequent updates; do not commit it.
+
+Hosted GitHub Actions did not start successfully on the first attempt; the local Termux build is the verified route. The user-confirmed installation and display output establish a native application proof of concept, not root or unrestricted system access.
