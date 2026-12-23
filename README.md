@@ -1,4 +1,4 @@
-# QIDI Frankenstein v1.2
+# QIDI Frankenstein v1.3
 
 Research client for QIDI VIDA MER-A1 on Android/Termux. No root required. Normal modes are read-only with respect to device files.
 
@@ -59,3 +59,21 @@ python ~/frankenstein/qidi_frankenstein.py --mode put --source ~/frankenstein-he
 After `UPLOAD VERIFIED` and `SESSION CLOSED`, disconnect USB, open the glasses' app-management settings, select the downloaded APK, review the warning and approve installation of your own trusted test APK. Then open Frankenstein Hello from the app menu. The exact menu labels may vary by firmware/language. The test application requests no permissions. Camera, microphone, sensors and networking are not yet validated from custom applications. Keep the local test signing key private and retain it for subsequent updates; do not commit it.
 
 Hosted GitHub Actions did not start successfully on the first attempt; the local Termux build is the verified route. The user-confirmed installation and display output establish a native application proof of concept, not root or unrestricted system access.
+
+## Explorer 0.1 (experimental)
+
+Native Android diagnostics without root. Reports device/build, CPU, memory, logical display, camera metadata, sensors, audio devices, network capabilities, battery, storage and visible system packages. No camera or audio recording, no Internet permission, no collection of account identifiers or network addresses. Some probes may be restricted by Android. One normal network-state permission is requested in the manifest.
+
+```sh
+git -C ~/frankenstein pull --ff-only
+bash ~/frankenstein/build-explorer.sh
+python ~/frankenstein/qidi_frankenstein.py --mode put --source ~/frankenstein-explorer.apk --confirm-write
+```
+
+Install and launch Frankenstein Explorer through the glasses' app-management menu. After REPORT SAVED, reconnect USB:
+
+```sh
+python ~/frankenstein/qidi_frankenstein.py --mode report
+```
+
+The report is saved as explorer.json in the printed local run directory. The app attempts to publish its report in Downloads via MediaStore, with a fallback to its own external files directory. It does not replace Hello. Explorer compilation, installation and report visibility are not yet verified on physical glasses.
