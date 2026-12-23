@@ -40,7 +40,7 @@ if [[ "$packaged" != 1 ]]; then
     exit 1
 fi
 echo "PACKAGING OK"
-ecj -1.8 -d "$work/classes" "$repo/explorer/src/com/frankenstein/explorer/MainActivity.java"
+ecj -d "$work/classes" "$repo/explorer/src/com/frankenstein/explorer/MainActivity.java"
 dx --dex --output="$work/classes.dex" "$work/classes"
 (cd "$work" && zip -q unsigned.apk classes.dex)
 input="$work/unsigned.apk"
