@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QIDI Frankenstein v1.3: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
+"""QIDI Frankenstein v1.4: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
 import argparse
 import ast
 from urllib.parse import urlsplit
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import traceback
+import zipfile
 
 HOME = Path.home()
 BASE = HOME / 'qidi-research'
@@ -23,12 +24,12 @@ STATE = BASE / 'session.json'
 VIDPID = (0x18d1, 0x4ee1)
 ROOT = 0xffffffff
 OK, ALREADY, NOT_OPEN, INVALID = 0x2001, 0x201e, 0x2003, 0x2009
-OPS = {0x1001:'GetDeviceInfo', 0x1002:'OpenSession', 0x1003:'CloseSession', 0x1004:'GetStorageIDs', 0x1005:'GetStorageInfo', 0x1007:'GetObjectHandles', 0x1008:'GetObjectInfo', 0x1009:'GetObject', 0x100c:'SendObjectInfo', 0x100d:'SendObject', 0x1015:'GetDevicePropValue'}
+OPS = {0x1001:'GetDeviceInfo', 0x1002:'OpenSession', 0x1003:'CloseSession', 0x1004:'GetStorageIDs', 0x1005:'GetStorageInfo', 0x1007:'GetObjectHandles', 0x1008:'GetObjectInfo', 0x1009:'GetObject', 0x100c:'SendObjectInfo', 0x100d:'SendObject', 0x1015:'GetDevicePropValue', 0x101b:'GetPartialObject'}
 TARGET = 'Android/data/com.qidi.glass.global.assistant/files/'
 TARGETS = [TARGET+'KWS/config.json', TARGET+'AIUI/ivw/vtn/aiui.cfg', TARGET+'AIUI/ivw/vtn/msc.cfg', TARGET+'AIUI/ivw/vtn/vtn.ini']
 MAX_FILE = 64 * 1024
 MAX_PACKET = 16 * 1024 * 1024 + 12
-VERSION = '1.3'
+VERSION = '1.4'
 
 class ProtocolError(Exception): pass
 class MTPError(Exception):
@@ -215,10 +216,60 @@ class Explorer:
         data=self.c.call(0x1009,(m['handle'],))
         if len(data)!=m['size']: raise ProtocolError('Explorer report size mismatch')
         report=json.loads(data)
-        if not isinstance(report,dict) or report.get('app')!='Frankenstein Explorer 0.1':
+        if not isinstance(report,dict) or report.get('app') not in ('Frankenstein Explorer 0.1','Frankenstein Explorer 0.2'):
             raise ProtocolError('Unexpected Explorer report format')
         atomic_json(self.run/'explorer.json',report)
         self.log('EXPLORER REPORT SAVED: '+str(self.run/'explorer.json'))
+    def fetch_apk_export(self,info):
+        candidates=[]
+        for path in ('Download','Android/data/com.frankenstein.explorer/files'):
+            try: folder=self.resolve(path)
+            except LookupError: continue
+            if not folder['dir']: continue
+            for m in self.children(folder['handle']):
+                if not m['dir'] and re.fullmatch(r'frankenstein-apks-\d{10,17}\.zip',m['name']):
+                    candidates.append(m)
+        if not candidates: raise LookupError('No APK export visible. Press EXPORT QIDI APKs on the glasses first.')
+        m=max(candidates,key=lambda x:int(x['name'].split('-')[-1].split('.')[0]))
+        size=m['size']
+        if not 0<size<=130*1024*1024: raise ProtocolError('Unexpected APK archive size')
+        dest=self.run/'qidi-apks.zip'; tmp=dest.with_suffix('.zip.part')
+        digest=hashlib.sha256(); offset=0
+        with tmp.open('xb') as out:
+            if size<=1024*1024:
+                data=self.c.call(0x1009,(m['handle'],))
+                if len(data)!=size: raise ProtocolError('Archive size mismatch')
+                out.write(data); digest.update(data); offset=size
+            else:
+                if '0x101b' not in info['operations']: raise ProtocolError('Partial reads not advertised')
+                while offset<size:
+                    amount=min(1024*1024,size-offset)
+                    data=self.c.call(0x101b,(m['handle'],offset,amount))
+                    if len(data)!=amount: raise ProtocolError(f'Partial read mismatch at {offset}')
+                    out.write(data); digest.update(data); offset+=len(data)
+                    if offset%(8*1024*1024)==0 or offset==size:
+                        self.log(f'APK EXPORT: {offset}/{size} bytes')
+        with zipfile.ZipFile(tmp) as z:
+            names=z.namelist()
+            if len(names)!=len(set(names)) or len(names)>100 or sum(x.file_size for x in z.infolist())>130*1024*1024:
+                raise ProtocolError('Unexpected archive contents')
+            allowed={'com.qidi.glass.'+x for x in ('ota','settings','screen.cast','connect.service','client.system','launcher')}
+            if 'manifest.json' not in names or any(n!='manifest.json' and (not re.fullmatch(r'com\.qidi\.glass\.[a-z.]+/(base|split-\d+)\.apk',n) or n.split('/')[0] not in allowed) for n in names):
+                raise ProtocolError('Unexpected archive paths')
+            if z.getinfo('manifest.json').file_size>512*1024: raise ProtocolError('Manifest too large')
+            index=json.loads(z.read('manifest.json'))
+            entries=index['files']
+            if {r['entry'] for r in entries}!=set(names)-{'manifest.json'}: raise ProtocolError('Manifest mismatch')
+            for r in entries:
+                h=hashlib.sha256()
+                with z.open(r['entry']) as stream:
+                    for chunk in iter(lambda:stream.read(65536),b''): h.update(chunk)
+                if z.getinfo(r['entry']).file_size!=r['size'] or h.hexdigest()!=r['sha256']:
+                    raise ProtocolError('APK hash mismatch: '+r['entry'])
+        os.replace(tmp,dest)
+        atomic_json(self.run/'apk-export.json',{'archive_sha256':digest.hexdigest(),'index':index})
+        self.log(f'APK EXPORT VERIFIED: {len(entries)} APKs, {size} bytes, {dest}')
+        if index.get('skipped') or not entries: self.partial=True
     def walk(self,parent=ROOT,prefix='',depth=0,emit=print,visit=None):
         if depth>=12: self.partial=True; emit('DEPTH LIMIT '+prefix); return
         for m in self.children(parent):
@@ -422,6 +473,7 @@ def worker(args):
                                 manifest.extend(exp.manifest); atomic_json(run/'manifest.json',manifest)
                     if args.mode=='put': put_file(exp,args,info)
                     if args.mode=='report': exp.fetch_explorer_report()
+                    if args.mode=='apks': exp.fetch_apk_export(info)
                     partial |= exp.partial
                 if args.mode=='backup': log(f'BACKUP FILES: {budget["saved"]}; unused budget: {budget["left"]} bytes')
                 log(f'CONFIGS SAVED: {saved}'); result='PARTIAL' if partial else 'OK'
@@ -481,7 +533,7 @@ def launcher(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('all','configs','tree','status','backup','hardware','inspect','compare','put','report'),default='configs')
+    p.add_argument('--mode',choices=('all','configs','tree','status','backup','hardware','inspect','compare','put','report','apks'),default='configs')
     p.add_argument('--version',action='version',version=VERSION)
     p.add_argument('--report',help='local run directory for inspect')
     p.add_argument('--before',help='older local run directory for compare')
