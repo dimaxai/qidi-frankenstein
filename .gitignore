@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.log
+qidi-research/
+qidi-configs/
+configs/
+session.json
+*.part
+.env
