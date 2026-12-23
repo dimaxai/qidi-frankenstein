@@ -1,0 +1,33 @@
+name: Build Hello APK
+on:
+  push:
+    paths:
+      - 'hello/**'
+      - '.github/workflows/hello.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - run: bash hello/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frankenstein-hello
+          path: hello/build/frankenstein-hello.apk
+      - name: Publish test APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="hello-${GITHUB_SHA:0:8}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Frankenstein Hello test" --notes "Test APK for QIDI; no permissions. Signed with a temporary test key." --prerelease
+          fi
+          gh release upload "$tag" hello/build/frankenstein-hello.apk --clobber
