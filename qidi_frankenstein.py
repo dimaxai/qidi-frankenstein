@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""QIDI Frankenstein v1.1: QIDI MER-A1 read-only MTP research client for Termux. Python 3.9+."""
+"""QIDI Frankenstein v1.2: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
 import argparse
+import ast
+from urllib.parse import urlsplit
 import datetime as dt
 import fcntl
 import hashlib
@@ -21,11 +23,12 @@ STATE = BASE / 'session.json'
 VIDPID = (0x18d1, 0x4ee1)
 ROOT = 0xffffffff
 OK, ALREADY, NOT_OPEN, INVALID = 0x2001, 0x201e, 0x2003, 0x2009
-OPS = {0x1001:'GetDeviceInfo', 0x1002:'OpenSession', 0x1003:'CloseSession', 0x1004:'GetStorageIDs', 0x1005:'GetStorageInfo', 0x1007:'GetObjectHandles', 0x1008:'GetObjectInfo', 0x1009:'GetObject'}
+OPS = {0x1001:'GetDeviceInfo', 0x1002:'OpenSession', 0x1003:'CloseSession', 0x1004:'GetStorageIDs', 0x1005:'GetStorageInfo', 0x1007:'GetObjectHandles', 0x1008:'GetObjectInfo', 0x1009:'GetObject', 0x100c:'SendObjectInfo', 0x100d:'SendObject', 0x1015:'GetDevicePropValue'}
 TARGET = 'Android/data/com.qidi.glass.global.assistant/files/'
 TARGETS = [TARGET+'KWS/config.json', TARGET+'AIUI/ivw/vtn/aiui.cfg', TARGET+'AIUI/ivw/vtn/msc.cfg', TARGET+'AIUI/ivw/vtn/vtn.ini']
 MAX_FILE = 64 * 1024
-MAX_PACKET = 2 * 1024 * 1024
+MAX_PACKET = 16 * 1024 * 1024 + 12
+VERSION = '1.2'
 
 class ProtocolError(Exception): pass
 class MTPError(Exception):
@@ -84,7 +87,7 @@ class Client:
         self.buf=bytearray(); self.sid=None; self.tx=1; self.synced=True
     def receive(self):
         # Buffer split containers and any coalesced replies; ignore bounded ZLPs.
-        for _ in range(512):
+        for _ in range(2048):
             if len(self.buf)>=12:
                 n,typ,code,tx=struct.unpack_from('<IHHI',self.buf)
                 if not 12<=n<=MAX_PACKET: raise ProtocolError(f'Bad packet length {n}')
@@ -94,12 +97,19 @@ class Client:
                     return typ,code,tx,payload
             self.buf.extend(self.h.bulkRead(0x81,16384,timeout=5000))
         raise ProtocolError('Incomplete response')
-    def request(self,op,tx,params=(),expect=False):
+    def request(self,op,tx,params=(),expect=False,outbound=None,response=False):
         time.sleep(self.delay)
         packet=struct.pack('<IHHI',12+4*len(params),1,op,tx)+struct.pack('<'+'I'*len(params),*params)
         self.synced=False
         self.log(f'TX {OPS.get(op,hex(op))} tx={tx} {packet.hex(" ")}')
         if self.h.bulkWrite(0x01,packet,timeout=5000)!=len(packet): raise ProtocolError('Short write')
+        if outbound is not None:
+            block=struct.pack('<IHHI',12+len(outbound),2,op,tx)+outbound
+            self.log(f'TX DATA op={op:#06x} len={len(block)}')
+            if self.h.bulkWrite(0x01,block,timeout=15000)!=len(block): raise ProtocolError('Short data write')
+            # QIDI bulk OUT max packet size is 512 bytes in the known descriptor.
+            if len(block)%512==0:
+                if self.h.bulkWrite(0x01,b'',timeout=5000)!=0: raise ProtocolError('Unexpected ZLP result')
         typ,code,got,payload=self.receive(); data=None
         if typ==2:
             if not expect or code!=op or got!=tx: raise ProtocolError('Unexpected data container')
@@ -108,11 +118,11 @@ class Client:
         self.synced=True
         if code!=OK: raise MTPError(op,tx,code,payload)
         if expect and data is None: raise ProtocolError('Missing data phase')
-        return data
-    def call(self,op,params=(),expect=True):
+        return payload if response else data
+    def call(self,op,params=(),expect=True,outbound=None,response=False):
         t=self.tx; self.tx+=1
         self.persist({'session':self.sid,'next_tx':self.tx})
-        return self.request(op,t,params,expect)
+        return self.request(op,t,params,expect,outbound,response)
     def open(self, recover, previous):
         candidate=0x51000000 | secrets.randbits(24)
         try: self.request(0x1002,0,(candidate,))
@@ -148,7 +158,7 @@ class Client:
 class Explorer:
     def __init__(self,client,store,run,log,limit):
         self.c=client; self.store=store; self.run=run; self.log=log; self.limit=limit
-        self.cache={}; self.visited=set(); self.count=0; self.partial=False
+        self.cache={}; self.visited=set(); self.count=0; self.partial=False; self.manifest=[]
     def children(self,parent):
         if parent in self.cache: return self.cache[parent]
         try: handles=uint_array(self.c.call(0x1007,(self.store,0,parent)))
@@ -188,14 +198,140 @@ class Explorer:
         dest=self.run/'configs'/Path(path).name; dest.parent.mkdir(exist_ok=True)
         tmp=dest.with_suffix(dest.suffix+'.part'); tmp.write_bytes(data); os.replace(tmp,dest)
         self.log(f'SAVED {dest.name} {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}')
-    def walk(self,parent=ROOT,prefix='',depth=0,emit=print):
+    def walk(self,parent=ROOT,prefix='',depth=0,emit=print,visit=None):
         if depth>=12: self.partial=True; emit('DEPTH LIMIT '+prefix); return
         for m in self.children(parent):
             h=m['handle']; path=prefix+'/'+m['name']
             if h in self.visited: self.partial=True; emit('SKIP duplicate '+repr(path)); continue
             self.visited.add(h)
+            self.manifest.append({'path':path,'size':m['size'],'dir':m['dir'],'storage':self.store})
+            if visit is not None and not m['dir']: visit(m,path)
             emit(f'{"DIR " if m["dir"] else "FILE"} {h:#010x} {m["size"]:>10} {path!r}')
-            if m['dir']: self.walk(h,path,depth+1,emit)
+            if m['dir']: self.walk(h,path,depth+1,emit,visit)
+
+def safe_relative(path):
+    parts=path.lstrip('/').split('/')
+    if any(not p or p in ('.','..') or '\\' in p or any(ord(c)<32 for c in p) for p in parts):
+        raise LookupError('Unsafe object path')
+    return Path(*parts)
+
+def backup_visitor(exp,args,budget):
+    def visit(m,path):
+        size=m['size']
+        try:
+            if size>args.max_file_mib*1024*1024 or size>budget['left']:
+                raise LookupError('size/budget limit')
+            rel=safe_relative(path)
+            dest=exp.run/'backup'/f'{exp.store:08x}'/rel
+            data=exp.c.call(0x1009,(m['handle'],))
+            if len(data)!=size: raise LookupError('size mismatch')
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            if dest.exists(): raise LookupError('duplicate local path')
+            tmp=dest.with_name(dest.name+'.part')
+            tmp.write_bytes(data); os.replace(tmp,dest)
+            budget['left']-=size; budget['saved']+=1
+            exp.manifest[-1]['sha256']=hashlib.sha256(data).hexdigest()
+            exp.log(f'BACKUP SAVED {path!r} {size} bytes')
+        except LookupError as e:
+            exp.partial=True; exp.log(f'BACKUP SKIP {path!r}: {e}')
+        except MTPError as e:
+            if e.code!=INVALID: raise
+            exp.partial=True; exp.log(f'BACKUP INVALID {path!r}')
+    return visit
+
+def put_file(exp,args,info):
+    if not args.confirm_write or not args.source: raise ValueError('put requires --source and --confirm-write')
+    if not {'0x100c','0x100d'}.issubset(info['operations']): raise ProtocolError('Upload not advertised')
+    source=Path(args.source).expanduser()
+    if not source.is_file() or source.suffix.lower() not in ('.txt','.apk'):
+        raise ValueError('Only a local .txt or .apk test file is allowed')
+    if not 0<source.stat().st_size<=1024*1024: raise ValueError('Test upload limit: 1 MiB')
+    data=source.read_bytes()
+    if not 0<len(data)<=1024*1024: raise ValueError('File size changed')
+    parent=exp.resolve('Download')
+    if not parent['dir']: raise LookupError('Download is not a directory')
+    name='qidi-test-'+secrets.token_hex(6)+source.suffix.lower()
+    # Never overwrite existing files; use a random new name under Download.
+    if any(m['name'].casefold()==name.casefold() for m in exp.children(parent['handle'])):
+        raise LookupError('Destination already exists')
+    meta=bytearray(52)
+    struct.pack_into('<IHHI',meta,0,exp.store,0x3000,0,len(data))
+    struct.pack_into('<I',meta,38,parent['handle'])
+    encoded=(name+'\0').encode('utf-16le')
+    meta.extend(bytes([len(encoded)//2])+encoded+b'\0\0\0')
+    reply=exp.c.call(0x100c,(exp.store,parent['handle']),False,bytes(meta),True)
+    if len(reply)!=12: raise ProtocolError('SendObjectInfo response lacks handle; upload may be incomplete')
+    store,par,handle=struct.unpack('<III',reply)
+    if store!=exp.store or par!=parent['handle'] or not handle: raise ProtocolError('Unexpected upload destination')
+    exp.log(f'UPLOAD RESERVED Download/{name} handle={handle:#x}')
+    exp.c.call(0x100d,(),False,data)
+    result=exp.c.call(0x1009,(handle,))
+    if result!=data: raise ProtocolError('Upload read-back mismatch; file may remain on device')
+    exp.log(f'UPLOAD VERIFIED Download/{name} sha256={hashlib.sha256(result).hexdigest()}')
+    atomic_json(exp.run/'upload.json',{'path':'Download/'+name,'size':len(data),'sha256':hashlib.sha256(data).hexdigest()})
+
+def latest_run():
+    runs=sorted(p for p in BASE.iterdir() if p.is_dir() and (p/'result.json').is_file()) if BASE.exists() else []
+    if not runs: raise ValueError('No completed reports')
+    return runs[-1]
+
+def report_path(value):
+    return Path(value).expanduser() if value else latest_run()
+
+def inspect_report(run):
+    result={}
+    for p in sorted((run/'configs').glob('*')):
+        if not p.is_file() or p.stat().st_size>MAX_FILE: continue
+        data=p.read_bytes()
+        row={'size':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+        text=data.decode('utf-8',errors='replace')
+        # Whitelist only non-secret fields. Never include full config or auth fields.
+        if p.name=='config.json':
+            try:
+                j=json.loads(text)
+                for section,keys in {'vad_opts':('device','sampling_rate','threshold'),'kws_opts':('device','embedding_dim'),'speaker_opts':('enabled','embedding_dim')}.items():
+                    row[section]={k:j.get(section,{}).get(k) for k in keys}
+            except (ValueError,TypeError,AttributeError): row['parse']='invalid JSON'
+        elif p.name=='aiui.cfg':
+            row['hosts']=sorted(set(urlsplit(u).hostname for u in re.findall(r'(?:https|wss)://[A-Za-z0-9.:-]+',text) if urlsplit(u).hostname))
+            for k in ('interact_mode','intent_engine_type','vad_enable','save_datalog','debug_log'):
+                m=re.search(r'"'+k+r'"\s*:\s*"([^"]+)"',text)
+                if m: row[k]=m.group(1)
+        elif p.name=='vtn.ini':
+            for k in ('cae_enable','ivw_enable','thread_num','ivw_num'):
+                m=re.search(r'(?m)^\s*'+k+r'\s*=\s*(\d+)',text)
+                if m: row[k]=int(m.group(1))
+        result[p.name]=row
+    atomic_json(run/'inspection.json',result)
+    print(json.dumps(result,ensure_ascii=False,indent=2))
+    print('Inspection:',run/'inspection.json')
+    return 0 if result else 1
+
+def read_manifest(run):
+    p=run/'manifest.json'
+    if p.is_file():
+        return {(r['storage'],r['path']):r for r in json.loads(p.read_text())}
+    result={}; store=None
+    for line in (run/'tree.txt').read_text().splitlines():
+        if line.startswith('STORAGE '): store=int(line.split()[1],16)
+        elif line.startswith(('DIR ','FILE ')):
+            kind,handle,size,path=line.split(maxsplit=3)
+            name=ast.literal_eval(path)
+            result[(store,name)]={'path':name,'storage':store,'size':int(size),'dir':kind=='DIR'}
+    return result
+
+def compare_reports(before,after):
+    a,b=read_manifest(before),read_manifest(after)
+    out={'before':str(before),'after':str(after),'only_before':[a[k] for k in sorted(a.keys()-b.keys())],
+         'only_after':[b[k] for k in sorted(b.keys()-a.keys())],'changed':[]}
+    for k in sorted(a.keys()&b.keys()):
+        x,y=a[k],b[k]
+        if (x['size'],x['dir'])!=(y['size'],y['dir']) or (x.get('sha256') and y.get('sha256') and x['sha256']!=y['sha256']):
+            out['changed'].append({'before':x,'after':y})
+    atomic_json(after/'comparison.json',out)
+    print(json.dumps(out,ensure_ascii=False,indent=2))
+    print('Note: differences in visibility are not proof of deletion; equal sizes do not prove equal contents.')
+    return 0
 
 def descriptors(fd):
     os.lseek(fd,0,os.SEEK_SET); data=os.read(fd,65536)
@@ -206,10 +342,11 @@ def descriptors(fd):
         n,typ=data[p:p+2]
         if n<2 or p+n>len(data): break
         b=data[p:p+n]
+        if typ==2 and n>=9: rows.append({'configuration':b[5],'attributes':b[7],'max_power_ma':b[8]*2 if int.from_bytes(data[2:4],'little')<0x0300 else b[8]*8})
         if typ==4 and n>=9: rows.append({'interface':b[2],'alternate':b[3],'class':b[5],'subclass':b[6],'protocol':b[7]})
         if typ==5 and n>=7: rows.append({'endpoint':f'0x{b[2]:02x}','attributes':b[3],'max_packet':int.from_bytes(b[4:6],'little')})
         p+=n
-    return (vid,pid), {'vid_pid':f'{vid:04x}:{pid:04x}','usb_bcd':f'0x{int.from_bytes(data[2:4],"little"):04x}','descriptors':rows}
+    return (vid,pid), {'vid_pid':f'{vid:04x}:{pid:04x}','usb_bcd':f'0x{int.from_bytes(data[2:4],"little"):04x}','device_bcd':f'0x{int.from_bytes(data[12:14],"little"):04x}','descriptors':rows}
 
 def worker(args):
     import usb1
@@ -231,12 +368,20 @@ def worker(args):
             info=device_info(c.request(0x1001,0,expect=True))
             atomic_json(run/'device.json',info); log('DEVICE '+str({k:info[k] for k in ('manufacturer','model','version')}))
             if info['manufacturer'].upper()!='QIDI' or info['model']!='MER-A1': raise ProtocolError('Model mismatch')
-            if not c.open(args.mode!='status',state_read()): result='ACTIVE_SESSION'
+            if not c.open(args.mode not in ('status','hardware'),state_read()): result='ACTIVE_SESSION'
             elif args.mode=='status': result='OK'
+            elif args.mode=='hardware':
+                hw={'usb':desc,'mtp':info,'note':'USB and MTP descriptors only; SoC, RAM, sensors and camera are not established.'}
+                if '0x1015' in info['operations'] and '0x5001' in info['device_properties']:
+                    try:
+                        val=c.call(0x1015,(0x5001,))
+                        if len(val)==1: hw['battery_percent']=val[0]
+                    except MTPError as e: log('BATTERY PROPERTY UNAVAILABLE: '+str(e))
+                atomic_json(run/'hardware.json',hw); log('HARDWARE REPORT: '+str(run/'hardware.json')); result='OK'
             else:
                 stores=uint_array(c.call(0x1004)); log('STORAGES '+str([hex(s) for s in stores]))
-                saved=0; partial=False
-                for store in stores:
+                saved=0; partial=False; manifest=[]; budget={'left':args.budget_mib*1024*1024,'saved':0}
+                for store in (stores[:1] if args.mode=='put' else stores):
                     d=c.call(0x1005,(store,)); cap,free=struct.unpack_from('<QQ',d,6)
                     log(f'STORAGE {store:#x}: {cap} bytes total, {free} free')
                     exp=Explorer(c,store,run,log,args.limit)
@@ -247,11 +392,16 @@ def worker(args):
                             except MTPError as e:
                                 if e.code!=INVALID: raise
                                 log('TARGET INVALID: '+str(e)); partial=True
-                    if args.mode in ('all','tree'):
+                    if args.mode in ('all','tree','backup'):
                         with (run/'tree.txt').open('a',encoding='utf-8',buffering=1) as tree:
                             tree.write(f'STORAGE {store:#x}\n')
-                            exp.walk(emit=lambda s:print(s,file=tree,flush=True))
+                            try:
+                                exp.walk(emit=lambda s:print(s,file=tree,flush=True),visit=backup_visitor(exp,args,budget) if args.mode=='backup' else None)
+                            finally:
+                                manifest.extend(exp.manifest); atomic_json(run/'manifest.json',manifest)
+                    if args.mode=='put': put_file(exp,args,info)
                     partial |= exp.partial
+                if args.mode=='backup': log(f'BACKUP FILES: {budget["saved"]}; unused budget: {budget["left"]} bytes')
                 log(f'CONFIGS SAVED: {saved}'); result='PARTIAL' if partial else 'OK'
         except (Exception,KeyboardInterrupt) as e:
             error=e; log('PRIMARY ERROR: '+repr(e)); f.write(traceback.format_exc()); result='FAILED'
@@ -280,7 +430,9 @@ def launcher(args):
         run=BASE/(dt.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(2)); run.mkdir(mode=0o700)
         print('Report:',run,flush=True)
         # Termux passes the granted USB file descriptor as final argv item.
-        cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run),'--mode',args.mode,'--delay',str(args.delay),'--limit',str(args.limit),'--legacy-tx',str(args.legacy_tx)]
+        cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run),'--mode',args.mode,'--delay',str(args.delay),'--limit',str(args.limit),'--legacy-tx',str(args.legacy_tx),'--max-file-mib',str(args.max_file_mib),'--budget-mib',str(args.budget_mib)]
+        if args.source: cmd+=['--source',str(Path(args.source).expanduser().resolve())]
+        if args.confirm_write: cmd+=['--confirm-write']
         if any(re.search(r'\s',part) for part in cmd): raise RuntimeError('Copy script to $HOME first (no spaces in paths)')
         proc=subprocess.Popen(['termux-usb','-r','-e',' '.join(cmd),devices[0]])
         start=time.monotonic(); printed=0; exited=None
@@ -307,13 +459,27 @@ def launcher(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('all','configs','tree','status'),default='configs')
+    p.add_argument('--mode',choices=('all','configs','tree','status','backup','hardware','inspect','compare','put'),default='configs')
+    p.add_argument('--version',action='version',version=VERSION)
+    p.add_argument('--report',help='local run directory for inspect')
+    p.add_argument('--before',help='older local run directory for compare')
+    p.add_argument('--after',help='newer local run directory; default latest')
+    p.add_argument('--max-file-mib',type=int,default=8)
+    p.add_argument('--budget-mib',type=int,default=128)
+    p.add_argument('--source',help='local .txt or .apk file for experimental put')
+    p.add_argument('--confirm-write',action='store_true',help='explicitly authorize a new test file in Download')
     p.add_argument('--delay',type=float,default=.7)
     p.add_argument('--limit',type=int,default=200)
     p.add_argument('--legacy-tx',type=int,default=31,help='next transaction for legacy session 1; inferred from last log')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS); p.add_argument('--run',help=argparse.SUPPRESS); p.add_argument('fd',type=int,nargs='?',help=argparse.SUPPRESS)
     args=p.parse_args()
     if not .7<=args.delay<=10 or not 1<=args.limit<=1000 or not 1<=args.legacy_tx<0xffffffff: p.error('invalid delay, limit or transaction ID')
+    if not 1<=args.max_file_mib<=16 or not 1<=args.budget_mib<=512: p.error('invalid backup size limits')
+    if args.mode=='inspect': return inspect_report(report_path(args.report))
+    if args.mode=='compare':
+        if not args.before: p.error('compare requires --before')
+        return compare_reports(report_path(args.before),report_path(args.after))
+    if args.mode=='put' and (not args.source or not args.confirm_write): p.error('put requires --source and --confirm-write')
     if args.worker:
         if args.fd is None or not args.run: p.error('worker needs fd and run')
         return 0 if worker(args) in ('OK','PARTIAL') else 1
