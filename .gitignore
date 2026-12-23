@@ -7,3 +7,10 @@ configs/
 session.json
 *.part
 .env
+
+*.apk
+*.zip
+*.jks
+*.keystore
+apk-export.json
+explorer.json
