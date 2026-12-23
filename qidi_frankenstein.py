@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QIDI Frankenstein v1.2: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
+"""QIDI Frankenstein v1.3: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
 import argparse
 import ast
 from urllib.parse import urlsplit
@@ -28,7 +28,7 @@ TARGET = 'Android/data/com.qidi.glass.global.assistant/files/'
 TARGETS = [TARGET+'KWS/config.json', TARGET+'AIUI/ivw/vtn/aiui.cfg', TARGET+'AIUI/ivw/vtn/msc.cfg', TARGET+'AIUI/ivw/vtn/vtn.ini']
 MAX_FILE = 64 * 1024
 MAX_PACKET = 16 * 1024 * 1024 + 12
-VERSION = '1.2'
+VERSION = '1.3'
 
 class ProtocolError(Exception): pass
 class MTPError(Exception):
@@ -198,6 +198,27 @@ class Explorer:
         dest=self.run/'configs'/Path(path).name; dest.parent.mkdir(exist_ok=True)
         tmp=dest.with_suffix(dest.suffix+'.part'); tmp.write_bytes(data); os.replace(tmp,dest)
         self.log(f'SAVED {dest.name} {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}')
+    def fetch_explorer_report(self):
+        candidates=[]
+        for path in ('Download','Android/data/com.frankenstein.explorer/files'):
+            try:
+                folder=self.resolve(path)
+            except LookupError:
+                continue
+            if not folder['dir']: continue
+            for m in self.children(folder['handle']):
+                if not m['dir'] and re.fullmatch(r'frankenstein-explorer-\d{10,17}\.json',m['name']):
+                    candidates.append(m)
+        if not candidates: raise LookupError('No Explorer report visible via MTP. Launch Explorer and check REPORT SAVED.')
+        m=max(candidates,key=lambda x:int(x['name'].split('-')[-1].split('.')[0]))
+        if not 0<m['size']<=512*1024: raise LookupError('Unexpected Explorer report size')
+        data=self.c.call(0x1009,(m['handle'],))
+        if len(data)!=m['size']: raise ProtocolError('Explorer report size mismatch')
+        report=json.loads(data)
+        if not isinstance(report,dict) or report.get('app')!='Frankenstein Explorer 0.1':
+            raise ProtocolError('Unexpected Explorer report format')
+        atomic_json(self.run/'explorer.json',report)
+        self.log('EXPLORER REPORT SAVED: '+str(self.run/'explorer.json'))
     def walk(self,parent=ROOT,prefix='',depth=0,emit=print,visit=None):
         if depth>=12: self.partial=True; emit('DEPTH LIMIT '+prefix); return
         for m in self.children(parent):
@@ -400,6 +421,7 @@ def worker(args):
                             finally:
                                 manifest.extend(exp.manifest); atomic_json(run/'manifest.json',manifest)
                     if args.mode=='put': put_file(exp,args,info)
+                    if args.mode=='report': exp.fetch_explorer_report()
                     partial |= exp.partial
                 if args.mode=='backup': log(f'BACKUP FILES: {budget["saved"]}; unused budget: {budget["left"]} bytes')
                 log(f'CONFIGS SAVED: {saved}'); result='PARTIAL' if partial else 'OK'
@@ -459,7 +481,7 @@ def launcher(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('all','configs','tree','status','backup','hardware','inspect','compare','put'),default='configs')
+    p.add_argument('--mode',choices=('all','configs','tree','status','backup','hardware','inspect','compare','put','report'),default='configs')
     p.add_argument('--version',action='version',version=VERSION)
     p.add_argument('--report',help='local run directory for inspect')
     p.add_argument('--before',help='older local run directory for compare')
