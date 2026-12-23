@@ -4,6 +4,15 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.view.View;
+import java.io.InputStream;
+import java.io.FileInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import java.security.MessageDigest;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
@@ -40,6 +49,9 @@ import java.util.Arrays;
 
 public class MainActivity extends Activity {
     private TextView screen;
+    private Button exportButton;
+    private static final String[] EXPORT_PACKAGES={"com.qidi.glass.ota","com.qidi.glass.settings","com.qidi.glass.screen.cast","com.qidi.glass.connect.service","com.qidi.glass.client.system","com.qidi.glass.launcher"};
+    private static final long EXPORT_LIMIT=128L*1024*1024;
     private interface Probe { Object run() throws Exception; }
     private void probe(JSONObject root, String name, Probe p) {
         try { root.put(name,p.run()); }
@@ -58,9 +70,34 @@ public class MainActivity extends Activity {
         screen.setBackgroundColor(Color.BLACK);
         screen.setTextSize(16);
         screen.setText("FRANKENSTEIN\nEXPLORER\nSCANNING...");
-        setContentView(screen);
+        LinearLayout layout=new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setBackgroundColor(Color.BLACK);
+        layout.addView(screen,new LinearLayout.LayoutParams(-1,0,1));
+        exportButton=new Button(this);
+        exportButton.setText("EXPORT QIDI APKs");
+        exportButton.setEnabled(false);
+        exportButton.setFocusable(true);
+        exportButton.setOnClickListener(new View.OnClickListener(){
+            @Override public void onClick(View v){startExport();}
+        });
+        layout.addView(exportButton);
+        Button settings=new Button(this); settings.setText("ANDROID SETTINGS"); settings.setFocusable(true);
+        settings.setOnClickListener(new View.OnClickListener(){
+            @Override public void onClick(View v){openSettings("android.settings.SETTINGS");}
+        }); layout.addView(settings);
+        Button developer=new Button(this); developer.setText("DEVELOPER OPTIONS"); developer.setFocusable(true);
+        developer.setOnClickListener(new View.OnClickListener(){
+            @Override public void onClick(View v){openSettings("android.settings.APPLICATION_DEVELOPMENT_SETTINGS");}
+        }); layout.addView(developer);
+        Button about=new Button(this); about.setText("ABOUT DEVICE"); about.setFocusable(true);
+        about.setOnClickListener(new View.OnClickListener(){
+            @Override public void onClick(View v){openSettings("android.settings.DEVICE_INFO_SETTINGS");}
+        }); layout.addView(about);
+        setContentView(layout);
+        settings.requestFocus();
         new Thread(new Runnable() {
-            @Override public void run() { scan(); }
+            @Override public void run() { try{scan();}finally{enableExport();} }
         }).start();
     }
     private void show(final String s) {
@@ -71,7 +108,7 @@ public class MainActivity extends Activity {
     private void scan() {
         final JSONObject root=new JSONObject();
         try {
-            root.put("schema",1).put("app","Frankenstein Explorer 0.1");
+            root.put("schema",1).put("app","Frankenstein Explorer 0.2");
             probe(root,"build",new Probe(){public Object run() throws Exception {
                 JSONObject j=new JSONObject();
                 j.put("manufacturer",Build.MANUFACTURER).put("model",Build.MODEL)
@@ -192,11 +229,113 @@ public class MainActivity extends Activity {
             String name="frankenstein-explorer-"+System.currentTimeMillis()+".json";
             String path=save(name,root.toString(2).getBytes("UTF-8"));
             JSONObject m=root.optJSONObject("memory"),d=root.optJSONObject("display"),b=root.optJSONObject("build");
-            show("EXPLORER 0.1\n"+(b==null?"":b.optString("hardware"))+
+            show("EXPLORER 0.2\n"+(b==null?"":b.optString("hardware"))+
                 "\nRAM "+(m==null?"?":m.optLong("total_bytes")/1048576)+" MiB"+
                 "\n"+(d==null?"?":d.optInt("width_px")+" x "+d.optInt("height_px"))+
                 "\nREPORT SAVED\n"+(path.startsWith("Download")?"DOWNLOAD":"APP FILES"));
         }catch(Exception e){show("EXPLORER\nERROR\n"+e.getClass().getSimpleName());}
+    }
+    private void enableExport(){
+        runOnUiThread(new Runnable(){@Override public void run(){
+            if(!isFinishing()){exportButton.setEnabled(true); exportButton.requestFocus();}
+        }});
+    }
+    private void openSettings(String action){
+        try {
+            Intent i=new Intent(action);
+            i.setPackage("com.android.settings");
+            startActivity(i);
+        }catch(Exception e){show("SETTINGS UNAVAILABLE\n"+e.getClass().getSimpleName());}
+    }
+    private void startExport(){
+        exportButton.setEnabled(false);
+        show("EXPORTING APKs...\nKEEP APP OPEN");
+        new Thread(new Runnable(){@Override public void run(){
+            try {exportApks();}
+            catch(Exception e){show("EXPORT ERROR\n"+e.getClass().getSimpleName());}
+            finally{enableExport();}
+        }}).start();
+    }
+    private String shaHex(byte[] data){
+        StringBuilder s=new StringBuilder();
+        for(byte b:data)s.append(String.format(java.util.Locale.US,"%02x",b&255));
+        return s.toString();
+    }
+    private void exportApks() throws Exception{
+        File dir=getExternalFilesDir(null);
+        if(dir==null)throw new IllegalStateException("External files unavailable");
+        String name="frankenstein-apks-"+System.currentTimeMillis()+".zip";
+        File temp=new File(dir,name+".part");
+        JSONArray files=new JSONArray(), skipped=new JSONArray();
+        long total=0;
+        int count=0;
+        byte[] buffer=new byte[65536];
+        try{
+            try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(temp))){
+                zip.setLevel(0); // APKs are already compressed.
+                for(String pkg:EXPORT_PACKAGES){
+                    ApplicationInfo info;
+                    try{info=getPackageManager().getApplicationInfo(pkg,0);}
+                    catch(Exception e){skipped.put(new JSONObject().put("package",pkg).put("reason",e.getClass().getSimpleName()));continue;}
+                    java.util.ArrayList<String> paths=new java.util.ArrayList<String>();
+                    paths.add(info.sourceDir);
+                    if(info.splitSourceDirs!=null)paths.addAll(Arrays.asList(info.splitSourceDirs));
+                    for(int i=0;i<paths.size();i++){
+                        String path=paths.get(i);
+                        if(path==null){skipped.put(new JSONObject().put("package",pkg).put("reason","No APK path"));continue;}
+                        File src=new File(path); long size=src.length();
+                        if(!src.isFile() || !src.canRead() || size<=0 || size>EXPORT_LIMIT-total){
+                            skipped.put(new JSONObject().put("package",pkg).put("reason","Unreadable or size limit").put("part",i));continue;
+                        }
+                        InputStream opened;
+                        try{opened=new FileInputStream(src);}
+                        catch(Exception e){skipped.put(new JSONObject().put("package",pkg).put("reason",e.getClass().getSimpleName()).put("part",i));continue;}
+                        String entry=pkg+"/"+(i==0?"base.apk":"split-"+i+".apk");
+                        MessageDigest digest=MessageDigest.getInstance("SHA-256"); long read=0;
+                        try(InputStream in=opened){
+                            zip.putNextEntry(new ZipEntry(entry));
+                            int n;
+                            while((n=in.read(buffer))!=-1){
+                                if(read+n>size || total+read+n>EXPORT_LIMIT)throw new IllegalStateException("APK size changed");
+                                zip.write(buffer,0,n); digest.update(buffer,0,n);read+=n;
+                            }
+                            if(read!=size)throw new IllegalStateException("APK size changed");
+                            zip.closeEntry();
+                        }
+                        total+=read;count++;
+                        files.put(new JSONObject().put("package",pkg).put("entry",entry).put("size",read).put("sha256",shaHex(digest.digest())));
+                        show("EXPORTING APKs\n"+count+" FILES\n"+(total/1048576)+" MiB");
+                    }
+                }
+                JSONObject index=new JSONObject().put("schema",1).put("files",files).put("skipped",skipped);
+                zip.putNextEntry(new ZipEntry("manifest.json"));zip.write(index.toString(2).getBytes("UTF-8"));zip.closeEntry();
+            }
+            File completed=new File(dir,name);
+            if(!temp.renameTo(completed))throw new IllegalStateException("Rename failed");
+            String where="APP FILES";
+            Uri uri=null;
+            try{
+                ContentValues v=new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME,name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE,"application/zip");
+                v.put("relative_path",Environment.DIRECTORY_DOWNLOADS);
+                v.put("is_pending",1);
+                uri=getContentResolver().insert(Uri.parse("content://media/external/downloads"),v);
+                if(uri==null)throw new IllegalStateException("insert");
+                try(InputStream in=new FileInputStream(completed);OutputStream out=getContentResolver().openOutputStream(uri)){
+                    if(out==null)throw new IllegalStateException("openOutputStream");
+                    int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);
+                }
+                ContentValues done=new ContentValues();done.put("is_pending",0);
+                if(getContentResolver().update(uri,done,null,null)<1)throw new IllegalStateException("publish");
+                where="DOWNLOAD";
+                completed.delete(); // Only our temporary export copy, never installed APKs.
+            }catch(Exception e){
+                if(uri!=null)try{getContentResolver().delete(uri,null,null);}catch(Exception ignored){}
+                android.media.MediaScannerConnection.scanFile(this,new String[]{completed.getAbsolutePath()},null,null);
+            }
+            show("APK EXPORT SAVED\n"+count+" APKs\n"+(total/1048576)+" MiB\n"+where+"\nSKIPPED "+skipped.length());
+        }finally{if(temp.exists())temp.delete();}
     }
     private String save(String name,byte[] data) throws Exception {
         Uri uri=null;
