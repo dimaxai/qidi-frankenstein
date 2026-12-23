@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.frankenstein.explorer" android:versionCode="1" android:versionName="0.1">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="30"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <queries>
+        <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+        <package android:name="com.qidi.glass.launcher"/>
+        <package android:name="com.qidi.glass.ride"/>
+        <package android:name="com.qidi.glass.global.assistant"/>
+        <package android:name="com.iflytek.inputmethod.tv"/>
+        <package android:name="com.android.settings"/>
+        <package android:name="com.android.packageinstaller"/>
+        <package android:name="com.android.documentsui"/>
+    </queries>
+    <application android:label="Frankenstein Explorer" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+    </application>
+</manifest>
