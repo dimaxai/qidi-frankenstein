@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.6: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.7: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -64,7 +64,7 @@ class Transport:
         self.max_packet=max_packet
         self.log=log
         self.remote_max=MAX_DATA
-        self.next_local=1
+        self.next_local=1+secrets.randbelow(0x7ffff000)
         self.closed={}
     def send(self,name,a0=0,a1=0,data=b''):
         if len(data)>self.remote_max: raise RuntimeError('Outgoing payload too large')
@@ -88,9 +88,22 @@ class Transport:
         if checksum!=(sum(data)&0xffffffff):
             raise RuntimeError('ADB checksum mismatch')
         return name,a0,a1,data
+    def receive_handshake(self,timeout=5000):
+        # Reopening a USB handle does not necessarily empty the gadget queue.
+        # No stream is active before CNXN; stale CLSE cannot authorize a host.
+        end=time.monotonic()+timeout/1000
+        for _ in range(32):
+            remaining=int((end-time.monotonic())*1000)
+            if remaining<=0: break
+            name,a0,a1,data=self.receive(timeout=remaining)
+            if name==b'CLSE' and not data:
+                self.log(f'IGNORED STALE CLSE during handshake: {a0:#x}/{a1:#x}')
+                continue
+            return name,a0,a1,data
+        raise TimeoutError('No handshake response after stale packets')
     def connect(self,mode):
         self.send(b'CNXN',VERSION,MAX_DATA,b'host::\0')
-        name,a0,a1,data=self.receive()
+        name,a0,a1,data=self.receive_handshake()
         if name==b'AUTH':
             if (a0,a1,len(data))!=(1,0,20): raise RuntimeError('Unexpected AUTH challenge')
             self.log('AUTH TOKEN RECEIVED')
@@ -101,7 +114,7 @@ class Transport:
             signature=subprocess.run(['openssl','pkeyutl','-sign','-inkey',str(key),'-pkeyopt','rsa_padding_mode:pkcs1','-pkeyopt','digest:sha1'],input=data,capture_output=True,check=True,timeout=10).stdout
             if len(signature)!=256: raise RuntimeError('Expected RSA-2048 signature')
             self.send(b'AUTH',2,0,signature)
-            name,a0,a1,data=self.receive()
+            name,a0,a1,data=self.receive_handshake()
             if name==b'AUTH':
                 if (a0,a1,len(data))!=(1,0,20): raise RuntimeError('Unexpected second AUTH challenge')
                 # Derive the ADB-format public key from the existing private key.
@@ -114,7 +127,7 @@ class Transport:
                 fingerprint=':'.join(f'{v:02X}' for v in hashlib.md5(raw).digest())
                 self.log('CONFIRM Allow USB debugging ON GLASSES. Fingerprint: '+fingerprint)
                 self.send(b'AUTH',3,0,pub+b'\0')
-                name,a0,a1,data=self.receive(timeout=60000)
+                name,a0,a1,data=self.receive_handshake(timeout=60000)
         if name==b'STLS': return 'TLS_REQUIRED'
         if name!=b'CNXN': raise RuntimeError('Authorization not completed: '+repr(name))
         if a0<VERSION or not a1: raise RuntimeError('Invalid CNXN negotiation')
@@ -127,7 +140,7 @@ class Transport:
             left=int((end-time.monotonic())*1000)
             if left<=0: raise TimeoutError('Stream response deadline exceeded')
             name,a0,a1,data=self.receive(timeout=left,verbose=verbose)
-            if name==b'CLSE' and not data and a1 in self.closed and a0 in (0,self.closed[a1]):
+            if name==b'CLSE' and not data and a1!=local:
                 self.log(f'IGNORED LATE CLSE for closed stream {a1}')
                 continue
             if a1!=local: raise RuntimeError('Unexpected packet for another stream')
