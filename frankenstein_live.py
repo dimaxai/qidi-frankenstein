@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein Live 0.2: local browser mirror and input for QIDI MER-A1."""
+"""Frankenstein Live 0.3: local browser mirror and input for QIDI MER-A1."""
 import argparse
 import datetime as dt
 import fcntl
@@ -12,7 +12,7 @@ import secrets
 import subprocess
 import sys
 import time
-from frankenstein_adb import Transport, interface, validate_png, VIDPID
+from frankenstein_adb import Transport, interface, validate_png, ADB_USB_IDS
 from qidi_frankenstein import BASE, descriptors, atomic_json
 
 PAGE = r"""<!doctype html>
@@ -189,7 +189,8 @@ def worker(args):
             if not msg.startswith(('TX ','RX ','RECEIVED TOTAL:','SERVICE COMPLETE:')): log(msg)
         try:
             ids,desc=descriptors(args.fd)
-            if ids!=VIDPID: raise RuntimeError('Expected QIDI 18d1:4ee2; enable USB debugging')
+            log('USB '+desc['vid_pid'])
+            if ids not in ADB_USB_IDS: raise RuntimeError('Expected Android 18d1:4ee2 or 18d1:4ee7; enable USB debugging')
             number,ep_in,ep_out,max_packet=interface(desc)
             ctx=usb1.USBContext(with_device_discovery=False);ctx.open()
             handle=ctx.wrapSysDevice(args.fd)
