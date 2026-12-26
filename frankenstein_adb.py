@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.3: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.4: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -144,11 +144,12 @@ class Transport:
         end=time.monotonic()+60
         try:
             while time.monotonic()<end:
-                name,a0,a1,data=self.receive_for_stream(local,timeout=10000,verbose=False)
+                name,a0,a1,data=self.receive_for_stream(local,timeout=10000,verbose=True)
                 if (a0,a1)!=(remote,local): raise RuntimeError('Unexpected stream ID')
                 if name==b'WRTE':
                     if len(result)+len(data)>limit: raise RuntimeError('Service output limit exceeded')
                     result.extend(data)
+                    self.log(f'RECEIVED TOTAL: {len(result)} bytes')
                     self.send(b'OKAY',local,remote)
                 elif name==b'CLSE':
                     self.closed[local]=remote
@@ -177,6 +178,40 @@ def validate_png(data):
         p+=12+n
         if kind==b'IEND' and n==0 and p==len(data): return w,h
     raise RuntimeError('Incomplete PNG')
+
+def capture_path(name):
+    if not re.fullmatch(r'frankenstein-screen-\d{8}-\d{6}-[0-9a-f]{4}\.png',name):
+        raise RuntimeError('Invalid screenshot filename')
+    return '/sdcard/Download/'+name
+
+def save_screen(t,run,log):
+    name='frankenstein-screen-'+run.name.removeprefix('adb-')+'.png'
+    dest=capture_path(name)
+    # Unique name; do not overwrite an existing screenshot.
+    cmd=f'test ! -e {dest} && screencap -p {dest} && test -s {dest} && sha256sum {dest} && wc -c < {dest}'
+    log('CAPTURE ON GLASSES: '+dest)
+    output=t.read_service(('shell:'+cmd).encode(),4096).decode('utf-8','replace')
+    log('CAPTURE RESPONSE: '+repr(output))
+    m=re.fullmatch(r'\s*([0-9a-fA-F]{64})\s+\S+\s+(\d+)\s*',output)
+    if not m or not 0<int(m[2])<=16*1024*1024:
+        raise RuntimeError('Screenshot creation not confirmed')
+    atomic_json(run/'capture.json',{'name':name,'sha256':m[1].lower(),'size':int(m[2])})
+    log(f'CAPTURE SAVED ON GLASSES: {dest} ({m[2]} bytes)')
+
+def pull_screen(t,run,log):
+    m=json.loads((run/'capture-source.json').read_text())
+    dest=capture_path(m['name'])
+    size=m['size']
+    if not isinstance(size,int) or not 0<size<=16*1024*1024 or not re.fullmatch(r'[0-9a-f]{64}',m['sha256']):
+        raise RuntimeError('Invalid capture metadata')
+    log(f'PULL EXISTING SCREENSHOT: {dest} ({size} bytes)')
+    data=t.read_service(('exec:cat '+dest).encode(),size)
+    if len(data)!=size or hashlib.sha256(data).hexdigest()!=m['sha256']:
+        raise RuntimeError('Screenshot size or SHA-256 mismatch')
+    w,h=validate_png(data)
+    local=run/'screen.png'
+    local.write_bytes(data)
+    log(f'SCREENSHOT SAVED: {w}x{h} {local}')
 
 def worker(args):
     run=Path(args.run)
@@ -218,6 +253,8 @@ def worker(args):
                     dest=run/'screen.png'
                     dest.write_bytes(data)
                     log(f'SCREENSHOT SAVED: {w}x{h} {dest}')
+                if args.mode=='screen-save': save_screen(t,run,log)
+                if args.mode=='screen-pull': pull_screen(t,run,log)
                 result='OK'
         except (Exception,KeyboardInterrupt) as e:
             log('ERROR '+type(e).__name__+': '+str(e))
@@ -246,6 +283,11 @@ def launch(args):
         run=BASE/('adb-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(2))
         run.mkdir(mode=0o700)
         print('Report:',run,flush=True)
+        if args.mode=='screen-pull':
+            captures=sorted(BASE.glob('adb-*/capture.json'),key=lambda p:p.stat().st_mtime,reverse=True)
+            if not captures:
+                print('No confirmed capture; run --mode screen-save first'); return 2
+            atomic_json(run/'capture-source.json',json.loads(captures[0].read_text()))
         cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run),'--mode',args.mode]
         if any(re.search(r'\s',p) for p in cmd): raise RuntimeError('Paths must not contain spaces')
         proc=subprocess.Popen(['termux-usb','-r','-e',' '.join(cmd),devices[0]])
@@ -269,7 +311,7 @@ def launch(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('probe','id','screen'),default='probe')
+    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull'),default='probe')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--run',help=argparse.SUPPRESS)
     p.add_argument('fd',type=int,nargs='?',help=argparse.SUPPRESS)
