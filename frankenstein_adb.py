@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.8: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.9: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -19,6 +19,7 @@ import time
 from qidi_frankenstein import BASE, descriptors, atomic_json
 
 VIDPID=(0x18d1,0x4ee2)
+ADB_USB_IDS={VIDPID,(0x18d1,0x4ee7)}
 VERSION=0x01000000
 MAX_DATA=4096
 HEADER=struct.Struct('<6I')
@@ -295,7 +296,7 @@ def worker(args):
             ids,desc=descriptors(args.fd)
             atomic_json(run/'usb.json',desc)
             log('USB '+desc['vid_pid'])
-            if ids!=VIDPID: raise RuntimeError('Expected QIDI 18d1:4ee2 with USB debugging on')
+            if ids not in ADB_USB_IDS: raise RuntimeError('Expected Android 18d1:4ee2 or 18d1:4ee7 with USB debugging on')
             number,ep_in,ep_out,max_packet=interface(desc)
             log(f'ADB INTERFACE {number} IN={ep_in:#04x} OUT={ep_out:#04x} PACKET={max_packet}')
             ctx=usb1.USBContext(with_device_discovery=False)
