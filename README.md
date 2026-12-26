@@ -106,3 +106,20 @@ python ~/frankenstein/qidi_frankenstein.py --mode put --source ~/frankenstein-ex
 ```
 
 If bulk lookup disconnects the device, reconnect and repeat with `--no-bulk-lookup` after the previous worker has stopped. Object handles are resolved in each session, never reused across connections. No default delay change. The new lookup strategy is not yet validated on hardware.
+
+## Frankenstein Remote 0.1 (experimental)
+
+Separate local USB input controller for the owner's QIDI MER-A1. Uses Android Open Accessory 2.0 HID control requests on endpoint zero, not MTP, without sending ACCESSORY_START, changing USB configuration, requiring ADB or installing an app. Reference: https://source.android.com/docs/core/interaction/accessories/aoa2 and https://github.com/Genymobile/scrcpy/blob/master/doc/otg.md. QIDI compatibility is unverified. No screen capture or network listener; private local Unix socket connects the Termux launcher and its USB worker. Shares the research client's lock. Stop all other USB clients before using it.
+
+```sh
+git -C ~/frankenstein pull --ff-only && python -m py_compile ~/frankenstein/frankenstein_remote.py
+python ~/frankenstein/frankenstein_remote.py --mode check
+````
+
+The check only queries the AOA version. Version 2 or higher is a candidate for HID, not proof that registration and events work. If supported:
+
+```sh
+python ~/frankenstein/frankenstein_remote.py --mode remote
+```
+
+In the interactive prompt type commands (no shell prefix): `tab`, `shift-tab`, `up`, `down`, `enter`, `esc`, `move 30 -10`, `click`, `scroll -1`, `help`, `quit`. Commands are sent only on explicit user input. Check the glasses for actual response. HID devices are released/unregistered on normal exit or lost local connection; unplug the USB cable if cleanup fails. Five-minute idle timeout. Do not run concurrently with MTP transfers. No vendor APKs or private device data are included.
