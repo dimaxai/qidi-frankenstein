@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.10: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.11: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -347,6 +347,17 @@ def worker(args):
                     if data.strip()!=b'FRANKENSTEIN_IDLE_OK': raise RuntimeError('Unexpected idle response')
                     log('IDLE TEST PASSED')
                 if args.mode=='chatgpt-crash': chatgpt_crash(t,run,log)
+                if args.mode=='vibrator-check':
+                    cmd=("echo VIBRATOR; service check vibrator; "
+                         "echo CHATGPT_VERSION; dumpsys package com.openai.chatgpt | grep -E 'versionName=|versionCode=|primaryCpuAbi=|secondaryCpuAbi=' | head -n 8; "
+                         "echo WEBVIEW; dumpsys webviewupdate | grep -E 'Current WebView package|Minimum WebView version code' | head -n 5; "
+                         "echo FRANKENSTEIN_REPORT_END")
+                    dest=run/'vibrator-check.txt'
+                    data=t.read_service(('shell:'+cmd).encode(),16384,lambda data: dest.write_bytes(data))
+                    dest.write_bytes(data)
+                    log(data.decode('utf-8','replace').strip())
+                    if b'FRANKENSTEIN_REPORT_END' not in data: raise RuntimeError('Incomplete diagnostic')
+
                 if args.mode=='screen-save': save_screen(t,run,log)
                 if args.mode=='screen-pull': pull_screen(t,run,log)
                 result=check_screen(t,run,log) if args.mode=='screen-check' else 'OK'
@@ -415,7 +426,7 @@ def launch(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull','idle','screen-check','chatgpt-crash'),default='probe')
+    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull','idle','screen-check','chatgpt-crash','vibrator-check'),default='probe')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--run',help=argparse.SUPPRESS)
     p.add_argument('fd',type=int,nargs='?',help=argparse.SUPPRESS)
