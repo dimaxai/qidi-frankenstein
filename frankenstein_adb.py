@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.5: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.6: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -132,7 +132,7 @@ class Transport:
                 continue
             if a1!=local: raise RuntimeError('Unexpected packet for another stream')
             return name,a0,a1,data
-    def read_service(self,destination,limit):
+    def read_service(self,destination,limit,checkpoint=None):
         # A single local stream; no arbitrary commands accepted by the CLI.
         local=self.next_local
         self.next_local+=1
@@ -150,6 +150,7 @@ class Transport:
                     if len(result)+len(data)>limit: raise RuntimeError('Service output limit exceeded')
                     result.extend(data)
                     self.log(f'RECEIVED TOTAL: {len(result)} bytes')
+                    if checkpoint is not None: checkpoint(bytes(result))
                     self.send(b'OKAY',local,remote)
                 elif name==b'CLSE':
                     self.closed[local]=remote
@@ -191,7 +192,7 @@ def save_screen(t,run,log):
     cmd=f'test ! -e {dest} && screencap -p {dest} && test -s {dest} && sha256sum {dest} && wc -c < {dest}'
     log('CAPTURE ON GLASSES: '+dest)
     atomic_json(run/'capture-attempt.json',{'name':name})
-    output=t.read_service(('shell:'+cmd).encode(),4096).decode('utf-8','replace')
+    output=t.read_service(('shell:'+cmd).encode(),4096,lambda data:capture_checkpoint(data,name,run,log)).decode('utf-8','replace')
     record_capture(output,name,run,log)
 
 def record_capture(output,name,run,log):
@@ -200,8 +201,23 @@ def record_capture(output,name,run,log):
     m=re.fullmatch(r'\s*([0-9a-fA-F]{64})\s+\S+\s+(\d+)\s*',output)
     if not m or not 0<int(m[2])<=16*1024*1024:
         raise RuntimeError('Screenshot creation not confirmed')
-    atomic_json(run/'capture.json',{'name':name,'sha256':m[1].lower(),'size':int(m[2])})
+    atomic_json(run/'capture.json',{'name':name,'sha256':m[1].lower(),'size':int(m[2]),'stream_complete':True})
     log(f'CAPTURE SAVED ON GLASSES: {dest} ({m[2]} bytes)')
+
+def capture_checkpoint(data,name,run,log):
+    # Persist received bytes before acknowledging WRTE. A disconnect may
+    # prevent the final CLSE, but complete metadata can still be recovered.
+    (run/'capture-response.bin').write_bytes(data)
+    text=data.decode('utf-8','replace')
+    dest=capture_path(name)
+    m=re.fullmatch(r'\s*([0-9a-fA-F]{64})[ \t]+\*?'+re.escape(dest)+r'\r?\n[ \t]*(\d+)[ \t]*\r?\n',text)
+    if m and 0<int(m[2])<=16*1024*1024:
+        atomic_json(run/'capture.json',{'name':name,'sha256':m[1].lower(),'size':int(m[2]),'stream_complete':False})
+        log(f'CAPTURE METADATA RECOVERED: {m[2]} bytes (PNG still unverified)')
+    elif text.strip()=='SCREEN_NOT_FOUND_OR_EMPTY':
+        log('SCREEN NOT FOUND OR EMPTY (received marker)')
+    else:
+        log('CAPTURE RESPONSE SO FAR: '+repr(text))
 
 def check_screen(t,run,log):
     m=json.loads((run/'capture-source.json').read_text())
@@ -209,7 +225,7 @@ def check_screen(t,run,log):
     dest=capture_path(name)
     cmd=f'if test -s {dest}; then sha256sum {dest} && wc -c < {dest}; else echo SCREEN_NOT_FOUND_OR_EMPTY; fi'
     log('CHECK EXISTING CAPTURE: '+dest)
-    output=t.read_service(('shell:'+cmd).encode(),4096).decode('utf-8','replace')
+    output=t.read_service(('shell:'+cmd).encode(),4096,lambda data:capture_checkpoint(data,name,run,log)).decode('utf-8','replace')
     if output.strip()=='SCREEN_NOT_FOUND_OR_EMPTY':
         log('SCREEN NOT FOUND OR EMPTY')
         return 'NOT_FOUND'
@@ -223,7 +239,14 @@ def pull_screen(t,run,log):
     if not isinstance(size,int) or not 0<size<=16*1024*1024 or not re.fullmatch(r'[0-9a-f]{64}',m['sha256']):
         raise RuntimeError('Invalid capture metadata')
     log(f'PULL EXISTING SCREENSHOT: {dest} ({size} bytes)')
-    data=t.read_service(('exec:cat '+dest).encode(),size)
+    def checkpoint(data):
+        if len(data)==size:
+            if hashlib.sha256(data).hexdigest()!=m['sha256']:
+                raise RuntimeError('Screenshot SHA-256 mismatch')
+            w,h=validate_png(data)
+            (run/'screen.png').write_bytes(data)
+            log(f'SCREENSHOT VERIFIED BEFORE ACK: {w}x{h} {run/"screen.png"}')
+    data=t.read_service(('exec:cat '+dest).encode(),size,checkpoint)
     if len(data)!=size or hashlib.sha256(data).hexdigest()!=m['sha256']:
         raise RuntimeError('Screenshot size or SHA-256 mismatch')
     w,h=validate_png(data)
