@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein Live 0.3: local browser mirror and input for QIDI MER-A1."""
+"""Frankenstein Live 0.4: local browser mirror and input for QIDI MER-A1."""
 import argparse
 import datetime as dt
 import fcntl
@@ -173,7 +173,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(503,(type(e).__name__+': '+str(e))[:500].encode())
 
 def worker(args):
-    import usb1
     run=Path(args.run)
     config=json.loads((run/'config.json').read_text())
     ctx=handle=server=None
@@ -192,8 +191,14 @@ def worker(args):
             log('USB '+desc['vid_pid'])
             if ids not in ADB_USB_IDS: raise RuntimeError('Expected Android 18d1:4ee2 or 18d1:4ee7; enable USB debugging')
             number,ep_in,ep_out,max_packet=interface(desc)
-            ctx=usb1.USBContext(with_device_discovery=False);ctx.open()
-            handle=ctx.wrapSysDevice(args.fd)
+            log('USB BACKEND: '+config.get('backend','libusb'))
+            if config.get('backend')=='usbfs':
+                from frankenstein_usbfs import USBFS
+                handle=USBFS(args.fd)
+            else:
+                import usb1
+                ctx=usb1.USBContext(with_device_discovery=False);ctx.open()
+                handle=ctx.wrapSysDevice(args.fd)
             handle.claimInterface(number);claimed=True
             log('ADB INTERFACE CLAIMED')
             t=Transport(handle,ep_in,ep_out,max_packet,transport_log)
@@ -254,7 +259,7 @@ def launch(args):
                     time.sleep(2)
                 run=BASE/('live-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(2))
                 run.mkdir(mode=0o700)
-                atomic_json(run/'config.json',{'port':args.port,'token':token})
+                atomic_json(run/'config.json',{'port':args.port,'token':token,'backend':args.backend})
                 cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run)]
                 if any(re.search(r'\s',p) for p in cmd): raise RuntimeError('Paths must not contain spaces')
                 print(f'USB attempt {attempt+1}:',devices[0],'\nReport:',run,flush=True)
@@ -305,6 +310,7 @@ def launch(args):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--port',type=int,default=8765)
+    p.add_argument('--backend',choices=('libusb','usbfs'),default='libusb')
     p.add_argument('--open',action='store_true',help='Open phone browser after USB authorization')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--run',help=argparse.SUPPRESS)
