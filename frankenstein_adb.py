@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.4: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.5: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -190,13 +190,31 @@ def save_screen(t,run,log):
     # Unique name; do not overwrite an existing screenshot.
     cmd=f'test ! -e {dest} && screencap -p {dest} && test -s {dest} && sha256sum {dest} && wc -c < {dest}'
     log('CAPTURE ON GLASSES: '+dest)
+    atomic_json(run/'capture-attempt.json',{'name':name})
     output=t.read_service(('shell:'+cmd).encode(),4096).decode('utf-8','replace')
+    record_capture(output,name,run,log)
+
+def record_capture(output,name,run,log):
+    dest=capture_path(name)
     log('CAPTURE RESPONSE: '+repr(output))
     m=re.fullmatch(r'\s*([0-9a-fA-F]{64})\s+\S+\s+(\d+)\s*',output)
     if not m or not 0<int(m[2])<=16*1024*1024:
         raise RuntimeError('Screenshot creation not confirmed')
     atomic_json(run/'capture.json',{'name':name,'sha256':m[1].lower(),'size':int(m[2])})
     log(f'CAPTURE SAVED ON GLASSES: {dest} ({m[2]} bytes)')
+
+def check_screen(t,run,log):
+    m=json.loads((run/'capture-source.json').read_text())
+    name=m['name']
+    dest=capture_path(name)
+    cmd=f'if test -s {dest}; then sha256sum {dest} && wc -c < {dest}; else echo SCREEN_NOT_FOUND_OR_EMPTY; fi'
+    log('CHECK EXISTING CAPTURE: '+dest)
+    output=t.read_service(('shell:'+cmd).encode(),4096).decode('utf-8','replace')
+    if output.strip()=='SCREEN_NOT_FOUND_OR_EMPTY':
+        log('SCREEN NOT FOUND OR EMPTY')
+        return 'NOT_FOUND'
+    record_capture(output,name,run,log)
+    return 'OK'
 
 def pull_screen(t,run,log):
     m=json.loads((run/'capture-source.json').read_text())
@@ -253,9 +271,14 @@ def worker(args):
                     dest=run/'screen.png'
                     dest.write_bytes(data)
                     log(f'SCREENSHOT SAVED: {w}x{h} {dest}')
+                if args.mode=='idle':
+                    log('CONTROL TEST: sleep 3 seconds, then print marker')
+                    data=t.read_service(b'shell:sleep 3; echo FRANKENSTEIN_IDLE_OK',4096)
+                    if data.strip()!=b'FRANKENSTEIN_IDLE_OK': raise RuntimeError('Unexpected idle response')
+                    log('IDLE TEST PASSED')
                 if args.mode=='screen-save': save_screen(t,run,log)
                 if args.mode=='screen-pull': pull_screen(t,run,log)
-                result='OK'
+                result=check_screen(t,run,log) if args.mode=='screen-check' else 'OK'
         except (Exception,KeyboardInterrupt) as e:
             log('ERROR '+type(e).__name__+': '+str(e))
         finally:
@@ -283,6 +306,16 @@ def launch(args):
         run=BASE/('adb-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(2))
         run.mkdir(mode=0o700)
         print('Report:',run,flush=True)
+        if args.mode=='screen-check':
+            # Recover the latest attempted filename, including v0.4 logs.
+            name=None
+            for old in sorted(BASE.glob('adb-*/probe.log'),key=lambda p:p.stat().st_mtime,reverse=True):
+                m=re.search(r'CAPTURE ON GLASSES: /sdcard/Download/(frankenstein-screen-\d{8}-\d{6}-[0-9a-f]{4}\.png)',old.read_text(errors='replace'))
+                if m:
+                    name=m[1]; break
+            if name is None:
+                print('No previous capture attempt found'); return 2
+            atomic_json(run/'capture-source.json',{'name':name})
         if args.mode=='screen-pull':
             captures=sorted(BASE.glob('adb-*/capture.json'),key=lambda p:p.stat().st_mtime,reverse=True)
             if not captures:
@@ -311,7 +344,7 @@ def launch(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull'),default='probe')
+    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull','idle','screen-check'),default='probe')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--run',help=argparse.SUPPRESS)
     p.add_argument('fd',type=int,nargs='?',help=argparse.SUPPRESS)
