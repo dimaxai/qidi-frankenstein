@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.7: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.8: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -101,6 +101,20 @@ class Transport:
                 continue
             return name,a0,a1,data
         raise TimeoutError('No handshake response after stale packets')
+    def await_user_authorization(self,timeout=60000):
+        # An extra queued AUTH token is not an authorization decision.
+        # Do not resend public keys or open any service until the device
+        # actually responds with CNXN. Explicit user approval still applies.
+        end=time.monotonic()+timeout/1000
+        for _ in range(16):
+            left=int((end-time.monotonic())*1000)
+            if left<=0: break
+            name,a0,a1,data=self.receive_handshake(timeout=left)
+            if name==b'AUTH' and (a0,a1,len(data))==(1,0,20):
+                self.log('ADDITIONAL AUTH TOKEN; waiting for approval on glasses')
+                continue
+            return name,a0,a1,data
+        raise TimeoutError('No authorization confirmation; reconnect USB and retry')
     def connect(self,mode):
         self.send(b'CNXN',VERSION,MAX_DATA,b'host::\0')
         name,a0,a1,data=self.receive_handshake()
@@ -127,7 +141,7 @@ class Transport:
                 fingerprint=':'.join(f'{v:02X}' for v in hashlib.md5(raw).digest())
                 self.log('CONFIRM Allow USB debugging ON GLASSES. Fingerprint: '+fingerprint)
                 self.send(b'AUTH',3,0,pub+b'\0')
-                name,a0,a1,data=self.receive_handshake(timeout=60000)
+                name,a0,a1,data=self.await_user_authorization()
         if name==b'STLS': return 'TLS_REQUIRED'
         if name!=b'CNXN': raise RuntimeError('Authorization not completed: '+repr(name))
         if a0<VERSION or not a1: raise RuntimeError('Invalid CNXN negotiation')
