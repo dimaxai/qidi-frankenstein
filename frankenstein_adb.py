@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.9: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.10: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -282,6 +282,25 @@ def pull_screen(t,run,log):
     local.write_bytes(data)
     log(f'SCREENSHOT SAVED: {w}x{h} {local}')
 
+def chatgpt_crash(t,run,log):
+    # Read only crash buffer and package-specific exit history, without
+    # clearing logs, launching apps, changing settings or collecting accounts.
+    cmd=("echo SDK; getprop ro.build.version.sdk; "
+         "echo ABI; getprop ro.product.cpu.abilist; "
+         "echo GOOGLE_PACKAGES; pm path com.google.android.gms; pm path com.android.vending; "
+         "echo EXIT_HISTORY; dumpsys activity exit-info com.openai.chatgpt | head -n 45; "
+         "echo CRASH_BUFFER; logcat -b crash -d -t 200 -v threadtime | tail -c 32768; "
+         "echo FRANKENSTEIN_REPORT_END")
+    dest=run/'chatgpt-crash.txt'
+    def checkpoint(data):
+        dest.write_bytes(data)
+    data=t.read_service(('shell:'+cmd).encode(),65536,checkpoint)
+    checkpoint(data)
+    if b'FRANKENSTEIN_REPORT_END' not in data:
+        raise RuntimeError('Report incomplete; saved received bytes')
+    log('CHATGPT REPORT SAVED: '+str(dest))
+    log('Review local report before sharing; crash logs can contain private information.')
+
 def worker(args):
     run=Path(args.run)
     ctx=handle=None
@@ -327,6 +346,7 @@ def worker(args):
                     data=t.read_service(b'shell:sleep 3; echo FRANKENSTEIN_IDLE_OK',4096)
                     if data.strip()!=b'FRANKENSTEIN_IDLE_OK': raise RuntimeError('Unexpected idle response')
                     log('IDLE TEST PASSED')
+                if args.mode=='chatgpt-crash': chatgpt_crash(t,run,log)
                 if args.mode=='screen-save': save_screen(t,run,log)
                 if args.mode=='screen-pull': pull_screen(t,run,log)
                 result=check_screen(t,run,log) if args.mode=='screen-check' else 'OK'
@@ -395,7 +415,7 @@ def launch(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull','idle','screen-check'),default='probe')
+    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull','idle','screen-check','chatgpt-crash'),default='probe')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--run',help=argparse.SUPPRESS)
     p.add_argument('fd',type=int,nargs='?',help=argparse.SUPPRESS)
