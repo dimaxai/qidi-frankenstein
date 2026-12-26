@@ -123,3 +123,16 @@ python ~/frankenstein/frankenstein_remote.py --mode remote
 ```
 
 In the interactive prompt type commands (no shell prefix): `tab`, `shift-tab`, `up`, `down`, `enter`, `esc`, `move 30 -10`, `click`, `scroll -1`, `help`, `quit`. Commands are sent only on explicit user input. Check the glasses for actual response. HID devices are released/unregistered on normal exit or lost local connection; unplug the USB cable if cleanup fails. Five-minute idle timeout. Do not run concurrently with MTP transfers. No vendor APKs or private device data are included.
+
+## Frankenstein ADB 0.2 (experimental)
+
+Direct USB transport for QIDI 18d1:4ee2, with USB debugging enabled. The 0.1 CNXN/AUTH probe was confirmed on physical MER-A1. Version 0.2 adds standard RSA authorization using the existing local ~/.android/adbkey (OpenSSL signs the 20-byte prehashed token; adb pubkey derives the public key). If needed, approve the displayed fingerprint on the glasses. No authentication bypass, no private keys in logs or Git, no arbitrary shell commands yet. Stop other ADB and Frankenstein USB clients first.
+
+```sh
+command -v openssl || pkg install openssl-tool
+git -C ~/frankenstein pull --ff-only && python -m py_compile ~/frankenstein/frankenstein_adb.py
+python ~/frankenstein/frankenstein_adb.py --mode id
+python ~/frankenstein/frankenstein_adb.py --mode screen
+```
+
+Default --mode probe remains handshake-only. The id mode opens shell:id; screen additionally uses exec:screencap -p and validates PNG chunk checksums before saving screen.png locally. Version 0.2 is not yet hardware-validated. No TLS or scrcpy support in this client. Reference: https://android.googlesource.com/platform/system/core/+/refs/tags/android-11.0.0_r20/adb/protocol.txt
