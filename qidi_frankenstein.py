@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QIDI Frankenstein v1.6: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
+"""QIDI Frankenstein v1.7: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
 import argparse
 import ast
 from urllib.parse import urlsplit
@@ -29,7 +29,7 @@ TARGET = 'Android/data/com.qidi.glass.global.assistant/files/'
 TARGETS = [TARGET+'KWS/config.json', TARGET+'AIUI/ivw/vtn/aiui.cfg', TARGET+'AIUI/ivw/vtn/msc.cfg', TARGET+'AIUI/ivw/vtn/vtn.ini']
 MAX_FILE = 64 * 1024
 MAX_PACKET = 16 * 1024 * 1024 + 12
-VERSION = '1.6'
+VERSION = '1.7'
 
 class ProtocolError(Exception): pass
 class MTPError(Exception):
@@ -124,7 +124,15 @@ class Client:
         if outbound is not None:
             block=struct.pack('<IHHI',12+len(outbound),2,op,tx)+outbound
             self.log(f'TX DATA op={op:#06x} len={len(block)}')
-            if self.h.bulkWrite(0x01,block,timeout=15000)!=len(block): raise ProtocolError('Short data write')
+            if len(block)<=1024*1024+12:
+                if self.h.bulkWrite(0x01,block,timeout=15000)!=len(block): raise ProtocolError('Short data write')
+            else:
+                # Aligned bulk transfers within one MTP data container.
+                for offset in range(0,len(block),65536):
+                    chunk=block[offset:offset+65536]
+                    if self.h.bulkWrite(0x01,chunk,timeout=15000)!=len(chunk): raise ProtocolError('Short data write')
+                    if offset==0 or (offset+len(chunk))%1048576==0 or offset+len(chunk)==len(block):
+                        self.log(f'UPLOAD DATA: {offset+len(chunk)}/{len(block)} bytes')
             # QIDI bulk OUT max packet size is 512 bytes in the known descriptor.
             if len(block)%512==0:
                 if self.h.bulkWrite(0x01,b'',timeout=5000)!=0: raise ProtocolError('Unexpected ZLP result')
@@ -417,9 +425,10 @@ def put_file(exp,args,info):
     source=Path(args.source).expanduser()
     if not source.is_file() or source.suffix.lower() not in ('.txt','.apk'):
         raise ValueError('Only a local .txt or .apk test file is allowed')
-    if not 0<source.stat().st_size<=1024*1024: raise ValueError('Test upload limit: 1 MiB')
-    data=source.read_bytes()
-    if not 0<len(data)<=1024*1024: raise ValueError('File size changed')
+    limit=min(args.max_file_mib*1024*1024,16*1024*1024) if source.suffix.lower()=='.apk' else 1024*1024
+    if not 0<source.stat().st_size<=limit: raise ValueError(f'Upload limit: {limit} bytes')
+    with source.open('rb') as stream: data=stream.read(limit+1)
+    if not 0<len(data)<=limit: raise ValueError('File size changed')
     stem=re.sub(r'[^A-Za-z0-9_-]+','-',source.stem).strip('-')[:48] or 'qidi-test'
     name=stem+'-'+secrets.token_hex(12)+source.suffix.lower()
     # Fresh random name plus an explicit collision check; never overwrite.
