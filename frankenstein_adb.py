@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.2: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.3: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -64,6 +64,8 @@ class Transport:
         self.max_packet=max_packet
         self.log=log
         self.remote_max=MAX_DATA
+        self.next_local=1
+        self.closed={}
     def send(self,name,a0=0,a1=0,data=b''):
         if len(data)>self.remote_max: raise RuntimeError('Outgoing payload too large')
         self.log(f'TX {name.decode()} arg0={a0} arg1={a1} length={len(data)}')
@@ -119,25 +121,37 @@ class Transport:
         self.remote_max=min(a1,MAX_DATA)
         self.log('ADB CONNECTED; max payload '+str(self.remote_max))
         return 'CONNECTED'
+    def receive_for_stream(self,local,timeout=5000,verbose=True):
+        end=time.monotonic()+timeout/1000
+        while True:
+            left=int((end-time.monotonic())*1000)
+            if left<=0: raise TimeoutError('Stream response deadline exceeded')
+            name,a0,a1,data=self.receive(timeout=left,verbose=verbose)
+            if name==b'CLSE' and not data and a1 in self.closed and a0 in (0,self.closed[a1]):
+                self.log(f'IGNORED LATE CLSE for closed stream {a1}')
+                continue
+            if a1!=local: raise RuntimeError('Unexpected packet for another stream')
+            return name,a0,a1,data
     def read_service(self,destination,limit):
         # A single local stream; no arbitrary commands accepted by the CLI.
-        local=1
+        local=self.next_local
+        self.next_local+=1
         self.send(b'OPEN',local,0,destination+b'\0')
-        name,remote,target,data=self.receive()
+        name,remote,target,data=self.receive_for_stream(local)
         if name!=b'OKAY' or target!=local or not remote or data:
             raise RuntimeError('Service rejected: '+repr(name))
         result=bytearray()
         end=time.monotonic()+60
         try:
             while time.monotonic()<end:
-                name,a0,a1,data=self.receive(timeout=10000,verbose=False)
+                name,a0,a1,data=self.receive_for_stream(local,timeout=10000,verbose=False)
                 if (a0,a1)!=(remote,local): raise RuntimeError('Unexpected stream ID')
                 if name==b'WRTE':
                     if len(result)+len(data)>limit: raise RuntimeError('Service output limit exceeded')
                     result.extend(data)
                     self.send(b'OKAY',local,remote)
                 elif name==b'CLSE':
-                    self.send(b'CLSE',local,remote)
+                    self.closed[local]=remote
                     self.log(f'SERVICE COMPLETE: {len(result)} bytes')
                     return bytes(result)
                 else: raise RuntimeError('Unexpected stream packet: '+repr(name))
@@ -193,7 +207,7 @@ def worker(args):
             if state!='CONNECTED' or args.mode=='probe':
                 result=state
             else:
-                if args.mode in ('id','screen'):
+                if args.mode=='id':
                     data=t.read_service(b'shell:id',4096)
                     value=data.decode('utf-8','replace').strip()
                     if not value.startswith('uid='): raise RuntimeError('Unexpected id result')
