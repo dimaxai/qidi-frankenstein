@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QIDI Frankenstein v1.5: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
+"""QIDI Frankenstein v1.6: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
 import argparse
 import ast
 from urllib.parse import urlsplit
@@ -29,7 +29,7 @@ TARGET = 'Android/data/com.qidi.glass.global.assistant/files/'
 TARGETS = [TARGET+'KWS/config.json', TARGET+'AIUI/ivw/vtn/aiui.cfg', TARGET+'AIUI/ivw/vtn/msc.cfg', TARGET+'AIUI/ivw/vtn/vtn.ini']
 MAX_FILE = 64 * 1024
 MAX_PACKET = 16 * 1024 * 1024 + 12
-VERSION = '1.5'
+VERSION = '1.6'
 
 class ProtocolError(Exception): pass
 class MTPError(Exception):
@@ -216,19 +216,8 @@ class Explorer:
         dest=self.run/'configs'/Path(path).name; dest.parent.mkdir(exist_ok=True)
         tmp=dest.with_suffix(dest.suffix+'.part'); tmp.write_bytes(data); os.replace(tmp,dest)
         self.log(f'SAVED {dest.name} {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}')
-    def fetch_explorer_report(self):
-        candidates=[]
-        for path in ('Download','Android/data/com.frankenstein.explorer/files'):
-            try:
-                folder=self.resolve(path)
-            except LookupError:
-                continue
-            if not folder['dir']: continue
-            for m in self.children(folder['handle']):
-                if not m['dir'] and re.fullmatch(r'frankenstein-explorer-\d{10,17}\.json',m['name']):
-                    candidates.append(m)
-        if not candidates: raise LookupError('No Explorer report visible via MTP. Launch Explorer and check REPORT SAVED.')
-        m=max(candidates,key=lambda x:int(x['name'].split('-')[-1].split('.')[0]))
+    def fetch_explorer_report(self,info,args):
+        m=find_export(self,info,args,r'frankenstein-explorer-\d{10,17}\.json')
         if not 0<m['size']<=512*1024: raise LookupError('Unexpected Explorer report size')
         data=self.c.call(0x1009,(m['handle'],))
         if len(data)!=m['size']: raise ProtocolError('Explorer report size mismatch')
@@ -237,21 +226,13 @@ class Explorer:
             raise ProtocolError('Unexpected Explorer report format')
         atomic_json(self.run/'explorer.json',report)
         self.log('EXPLORER REPORT SAVED: '+str(self.run/'explorer.json'))
-    def fetch_apk_export(self,info):
-        candidates=[]
-        for path in ('Download','Android/data/com.frankenstein.explorer/files'):
-            try: folder=self.resolve(path)
-            except LookupError: continue
-            if not folder['dir']: continue
-            for m in self.children(folder['handle']):
-                if not m['dir'] and re.fullmatch(r'frankenstein-apks-\d{10,17}\.zip',m['name']):
-                    candidates.append(m)
-        if not candidates: raise LookupError('No APK export visible. Press EXPORT QIDI APKs on the glasses first.')
-        m=max(candidates,key=lambda x:int(x['name'].split('-')[-1].split('.')[0]))
+    def fetch_apk_export(self,info,args):
+        m=find_export(self,info,args,r'frankenstein-apks-\d{10,17}\.zip')
         size=m['size']
         if not 0<size<=130*1024*1024: raise ProtocolError('Unexpected APK archive size')
         dest=self.run/'qidi-apks.zip'; tmp=dest.with_suffix('.zip.part')
         digest=hashlib.sha256(); offset=0
+        self.log(f'APK EXPORT FOUND: {m["name"]} ({size} bytes)')
         with tmp.open('xb') as out:
             if size<=1024*1024:
                 data=self.c.call(0x1009,(m['handle'],))
@@ -260,11 +241,11 @@ class Explorer:
             else:
                 if '0x101b' not in info['operations']: raise ProtocolError('Partial reads not advertised')
                 while offset<size:
-                    amount=min(1024*1024,size-offset)
+                    amount=min(args.chunk_kib*1024,size-offset)
                     data=self.c.call(0x101b,(m['handle'],offset,amount))
                     if len(data)!=amount: raise ProtocolError(f'Partial read mismatch at {offset}')
                     out.write(data); digest.update(data); offset+=len(data)
-                    if offset%(8*1024*1024)==0 or offset==size:
+                    if offset%(1024*1024)==0 or offset==size:
                         self.log(f'APK EXPORT: {offset}/{size} bytes')
         with zipfile.ZipFile(tmp) as z:
             names=z.namelist()
@@ -332,6 +313,57 @@ def bulk_names(exp,parent):
     # AOSP uses handle=0, depth=1 for immediate root children.
     # Never use depth=0xffffffff or an all-object handle here.
     return filename_list(exp.c.call(0x9805,(0 if parent==ROOT else parent,0,0xdc07,0,1)))
+
+def find_export(exp,info,args,pattern):
+    use_bulk='0x9805' in info['operations'] and not args.no_bulk_lookup
+    cache={}
+    def names(parent):
+        nonlocal use_bulk
+        if parent in cache: return cache[parent]
+        if use_bulk:
+            try:
+                rows=bulk_names(exp,parent)
+                cache[parent]=rows
+                return rows
+            except (MTPError,ProtocolError) as e:
+                if not exp.c.synced: raise
+                exp.log('BULK READ LOOKUP UNAVAILABLE: '+str(e))
+                use_bulk=False
+        rows={}
+        for h in uint_array(exp.c.call(0x1007,(exp.store,0,parent))):
+            try: rows[h]=object_info(exp.c.call(0x1008,(h,)))['name']
+            except MTPError as e:
+                if e.code!=INVALID: raise
+        cache[parent]=rows
+        return rows
+    def checked(h,parent,name):
+        m=object_info(exp.c.call(0x1008,(h,)))
+        parents=(0,ROOT) if parent==ROOT else (parent,)
+        if m['storage']!=exp.store or m['parent'] not in parents or m['name']!=name:
+            return None
+        m['handle']=h
+        return m
+    def folder(path):
+        parent=ROOT
+        for part in path.split('/'):
+            matches=[]
+            for h,n in names(parent).items():
+                if n.casefold()==part.casefold():
+                    m=checked(h,parent,n)
+                    if m and m['dir']: matches.append(m)
+            if len(matches)!=1: return None
+            parent=matches[0]['handle']
+        return parent
+    # Prefer the published Downloads export; only look in app files if absent.
+    for path in ('Download','Android/data/com.frankenstein.explorer/files'):
+        exp.log('EXPORT LOOKUP: '+path)
+        parent=folder(path)
+        if parent is None: continue
+        candidates=[(h,n) for h,n in names(parent).items() if re.fullmatch(pattern,n)]
+        for h,n in sorted(candidates,key=lambda row:int(row[1].split('-')[-1].split('.')[0]),reverse=True):
+            m=checked(h,parent,n)
+            if m and not m['dir']: return m
+    raise LookupError('No matching export visible via MTP. Check SAVED in Explorer.')
 
 def upload_lookup(exp,info,args,name):
     use_bulk='0x9805' in info['operations'] and not args.no_bulk_lookup
@@ -521,8 +553,8 @@ def worker(args):
                 stores=uint_array(c.call(0x1004)); log('STORAGES '+str([hex(s) for s in stores]))
                 saved=0; partial=False; manifest=[]; budget={'left':args.budget_mib*1024*1024,'saved':0}
                 for store in (stores[:1] if args.mode=='put' else stores):
-                    if args.mode=='put':
-                        log(f'STORAGE {store:#x}: skipping capacity query for upload')
+                    if args.mode in ('put','report','apks'):
+                        log(f'STORAGE {store:#x}: skipping capacity query for targeted transfer')
                     else:
                         d=c.call(0x1005,(store,)); cap,free=struct.unpack_from('<QQ',d,6)
                         log(f'STORAGE {store:#x}: {cap} bytes total, {free} free')
@@ -542,8 +574,8 @@ def worker(args):
                             finally:
                                 manifest.extend(exp.manifest); atomic_json(run/'manifest.json',manifest)
                     if args.mode=='put': put_file(exp,args,info)
-                    if args.mode=='report': exp.fetch_explorer_report()
-                    if args.mode=='apks': exp.fetch_apk_export(info)
+                    if args.mode=='report': exp.fetch_explorer_report(info,args)
+                    if args.mode=='apks': exp.fetch_apk_export(info,args)
                     partial |= exp.partial
                 if args.mode=='backup': log(f'BACKUP FILES: {budget["saved"]}; unused budget: {budget["left"]} bytes')
                 log(f'CONFIGS SAVED: {saved}'); result='PARTIAL' if partial else 'OK'
@@ -578,6 +610,7 @@ def launcher(args):
         if args.source: cmd+=['--source',str(Path(args.source).expanduser().resolve())]
         if args.confirm_write: cmd+=['--confirm-write']
         if args.no_bulk_lookup: cmd+=['--no-bulk-lookup']
+        cmd+=['--chunk-kib',str(args.chunk_kib)]
         if any(re.search(r'\s',part) for part in cmd): raise RuntimeError('Copy script to $HOME first (no spaces in paths)')
         proc=subprocess.Popen(['termux-usb','-r','-e',' '.join(cmd),devices[0]])
         start=time.monotonic(); printed=0; exited=None
@@ -613,7 +646,8 @@ def main():
     p.add_argument('--budget-mib',type=int,default=128)
     p.add_argument('--source',help='local .txt or .apk file for experimental put')
     p.add_argument('--confirm-write',action='store_true',help='explicitly authorize a new test file in Download')
-    p.add_argument('--no-bulk-lookup',action='store_true',help='put: use individual object queries only')
+    p.add_argument('--no-bulk-lookup',action='store_true',help='targeted transfers: use individual object queries only')
+    p.add_argument('--chunk-kib',type=int,choices=(128,256,512,1024),default=1024,help='apks: partial read size in KiB')
     p.add_argument('--delay',type=float,default=.7)
     p.add_argument('--limit',type=int,default=200)
     p.add_argument('--legacy-tx',type=int,default=31,help='next transaction for legacy session 1; inferred from last log')
