@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein Live 0.1: local browser mirror and input for QIDI MER-A1."""
+"""Frankenstein Live 0.2: local browser mirror and input for QIDI MER-A1."""
 import argparse
 import datetime as dt
 import fcntl
@@ -16,7 +16,8 @@ from frankenstein_adb import Transport, interface, validate_png, VIDPID
 from qidi_frankenstein import BASE, descriptors, atomic_json
 
 PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="ru" translate="no"><head><meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Frankenstein Live</title>
 <style>
@@ -33,52 +34,53 @@ button:active{background:#385d47}button:disabled{opacity:.4}button.primary{color
 p{color:#9baaa2;font-size:13px;line-height:1.5}
 </style></head><body><main>
 <header><h1>FRANKENSTEIN LIVE</h1><small>USB / ADB</small></header>
-<div id="status">Connecting...</div>
-<div id="display"><span id="placeholder">Waiting for first frame</span><img id="screen" draggable="false" alt="QIDI display"></div>
-<div class="row"><button data-key="back">Back</button><button data-key="home">Home</button><button data-key="enter">Enter</button></div>
-<div class="row"><button data-key="left">Left</button><button data-key="up">Up</button><button data-key="right">Right</button></div>
-<div class="row"><button data-key="down">Down</button><button id="refresh">Refresh</button><button class="primary" id="toggle">Pause</button></div>
-<div class="row"><button data-key="tab">Tab</button><button data-key="center">Select</button><button id="stop">Stop USB</button></div>
-<p>Tap or swipe on the image to control the glasses. Frames are requested sequentially, not streamed as video. Keep Termux running. If USB disconnects, restart the script.</p>
+<div id="status">Подключение...</div>
+<div id="display"><span id="placeholder">Ожидание первого кадра</span><img id="screen" draggable="false" alt="QIDI display"></div>
+<div class="row"><button data-key="back">Назад</button><button data-key="home">Домой</button><button data-key="enter">Enter</button></div>
+<div class="row"><button data-key="left">←</button><button data-key="up">↑</button><button data-key="right">→</button></div>
+<div class="row"><button data-key="down">↓</button><button id="refresh">Обновить</button><button class="primary" id="toggle">Пауза</button></div>
+<div class="row"><button data-key="tab">Tab</button><button data-key="center">Выбрать</button><button id="stop">Стоп USB</button></div>
+<p>Нажимай на изображение или используй кнопки. Для точных нажатий включи паузу. При обрыве USB последний кадр остаётся на экране, а управление блокируется до нового кадра. Не закрывай Termux.</p>
 </main><script>
 'use strict';
 const token=location.hash.slice(1), img=document.getElementById('screen'), status=document.getElementById('status');
 const toggle=document.getElementById('toggle'), placeholder=document.getElementById('placeholder');
-let live=true,busy=false,stopped=false,timer=null,objectUrl=null,start=null,frames=0;
+let live=true,busy=false,stopped=false,fresh=false,timer=null,objectUrl=null,start=null,frames=0,retryDelay=1500;
 function say(s){status.textContent=s}
 async function call(path,body){
  const r=await fetch(path,{method:'POST',headers:{'X-Frankenstein-Token':token,'Content-Type':'application/json'},body:JSON.stringify(body||{}),cache:'no-store'});
- if(!r.ok){let t=await r.text();throw Error(t||('HTTP '+r.status))}
+ if(!r.ok){let t=await r.text();let e=Error(t||('HTTP '+r.status));e.status=r.status;throw e}
  return r;
 }
-function schedule(){clearTimeout(timer);if(live&&!stopped)timer=setTimeout(frame,800)}
-function halt(e){live=false;stopped=true;clearTimeout(timer);toggle.textContent='Stopped';say('Connection stopped: '+e.message+' — restart in Termux.')}
+function schedule(){clearTimeout(timer);if(live&&!stopped)timer=setTimeout(frame,retryDelay)}
+function halt(e){live=false;stopped=true;fresh=false;clearTimeout(timer);toggle.textContent='Стоп';say('Остановлено: '+e.message+' — проверь Termux.')} 
+function offline(e,input=false){fresh=false;retryDelay=2500;img.style.opacity='.55';if(e.status===403){halt(e);return}say((input?'Результат нажатия неизвестен; не повторяем. ':'Нет свежего кадра. ')+e.message+' — '+(live?'проверяем соединение…':'нажми Обновить.'));}
 async function showFrame(){
  const a=performance.now(),r=await call('/frame'),blob=await r.blob(),url=URL.createObjectURL(blob);
  try{
   await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(Error('Invalid frame'));img.src=url});
  }catch(e){URL.revokeObjectURL(url);throw e}
  if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=url;
- placeholder.style.display='none';img.style.display='block';frames++;
+ placeholder.style.display='none';img.style.display='block';img.style.opacity='1';frames++;fresh=true;retryDelay=1500;
  say(img.naturalWidth+' × '+img.naturalHeight+' | frame '+frames+' | '+Math.round(performance.now()-a)+' ms');
 }
-async function frame(){if(busy||stopped)return;busy=true;try{await showFrame()}catch(e){halt(e)}finally{busy=false;schedule()}}
+async function frame(){if(busy||stopped)return;busy=true;try{await showFrame()}catch(e){offline(e)}finally{busy=false;schedule()}}
 async function input(data){
- if(stopped||busy||!objectUrl)return;
+ if(stopped||!fresh||!objectUrl)return;if(busy){say('Кадр обновляется. Нажми Пауза и попробуй ещё раз.');return;}
  clearTimeout(timer);busy=true;
- try{await call('/input',data);await new Promise(r=>setTimeout(r,200));await showFrame()}catch(e){halt(e)}finally{busy=false;schedule()}
+ try{await call('/input',data);await new Promise(r=>setTimeout(r,200));await showFrame()}catch(e){offline(e,true)}finally{busy=false;schedule()}
 }
 function point(e){const r=img.getBoundingClientRect();return {x:Math.max(0,Math.min(img.naturalWidth-1,Math.round((e.clientX-r.left)*img.naturalWidth/r.width))),y:Math.max(0,Math.min(img.naturalHeight-1,Math.round((e.clientY-r.top)*img.naturalHeight/r.height)))}}
-img.addEventListener('pointerdown',e=>{if(!objectUrl||busy||stopped)return;start=point(e);img.setPointerCapture(e.pointerId)});
+img.addEventListener('pointerdown',e=>{if(!objectUrl||!fresh||stopped)return;if(busy){say('Кадр обновляется. Нажми Пауза и попробуй ещё раз.');return;}start=point(e);img.setPointerCapture(e.pointerId)});
 img.addEventListener('pointercancel',()=>start=null);
 img.addEventListener('pointerup',e=>{if(!start)return;const a=start,b=point(e);start=null;
  if(Math.hypot(a.x-b.x,a.y-b.y)>18)input({kind:'swipe',x:a.x,y:a.y,x2:b.x,y2:b.y});
  else input({kind:'tap',x:b.x,y:b.y})});
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>input({kind:'key',key:b.dataset.key}));
 document.getElementById('refresh').onclick=frame;
-toggle.onclick=()=>{if(stopped)return;live=!live;toggle.textContent=live?'Pause':'Live';if(live)frame();else clearTimeout(timer)};
+toggle.onclick=()=>{if(stopped)return;live=!live;toggle.textContent=live?'Пауза':'Live';if(live)frame();else clearTimeout(timer)};
 document.getElementById('stop').onclick=async()=>{if(stopped||busy){say('Pause and wait for current frame, then Stop USB.');return}
- clearTimeout(timer);live=false;try{await call('/stop');stopped=true;toggle.textContent='Stopped';say('USB session closed.')}catch(e){halt(e)}};
+ clearTimeout(timer);live=false;try{await call('/stop');stopped=true;toggle.textContent='Стоп';fresh=false;say('USB-сессия закрыта.')}catch(e){halt(e)}};
 if(token.length!==48)halt(Error('Open the complete local URL printed by Termux'));else frame();
 </script></body></html>"""
 
@@ -152,11 +154,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e: return self.reply(400,str(e).encode())
         try:
             if self.path=='/frame':
+                s.log('FRAME REQUEST')
                 data=s.transport.read_service(b'exec:screencap -p',16*1024*1024)
                 s.width,s.height=validate_png(data)
                 s.frames+=1
-                if s.frames==1: s.log(f'FIRST FRAME: {s.width}x{s.height}, {len(data)} bytes')
+                s.log(f'FRAME {s.frames}: {s.width}x{s.height}, {len(data)} bytes')
                 return self.reply(200,data,'image/png')
+            s.log('INPUT REQUEST: '+command)
             output=s.transport.read_service(('shell:'+command+' && echo FRANKENSTEIN_INPUT_OK').encode(),4096)
             if output.strip()!=b'FRANKENSTEIN_INPUT_OK':
                 raise RuntimeError('Android input command not confirmed')
@@ -165,6 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             s.log('LIVE ERROR: '+repr(e))
             s.failed=True;s.stop=True
+            s.retry=type(e).__name__=='USBErrorNoDevice'
             return self.reply(503,(type(e).__name__+': '+str(e))[:500].encode())
 
 def worker(args):
@@ -175,6 +180,7 @@ def worker(args):
     claimed=False
     number=None
     success=False
+    retry=False
     with (run/'live.log').open('w',encoding='utf-8',buffering=1) as f:
         def log(msg):
             print(dt.datetime.now().strftime('%H:%M:%S'),msg,file=f,flush=True)
@@ -198,7 +204,7 @@ def worker(args):
             server.transport=t
             server.log=log
             server.width=server.height=server.frames=0
-            server.stop=server.failed=False
+            server.stop=server.failed=server.retry=False
             server.last=time.monotonic()
             server.timeout=.5
             atomic_json(run/'ready.json',{'port':config['port']})
@@ -208,8 +214,10 @@ def worker(args):
                     log('Idle timeout');break
                 server.handle_request()
             success=not server.failed
+            retry=server.retry
         except (Exception,KeyboardInterrupt) as e:
             log('ERROR: '+repr(e))
+            retry=type(e).__name__=='USBErrorNoDevice'
         finally:
             if server is not None: server.server_close()
             if claimed:
@@ -219,7 +227,7 @@ def worker(args):
                 if obj is not None:
                     try: obj.close()
                     except Exception as e: log('CLEANUP '+label+': '+repr(e))
-            atomic_json(run/'result.json',{'ok':success})
+            atomic_json(run/'result.json',{'ok':success,'retry':retry})
             log('LIVE CLOSED')
     return 0 if success else 1
 
@@ -229,49 +237,69 @@ def launch(args):
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             print('Another Frankenstein client is running');return 2
-        devices=json.loads(subprocess.check_output(['termux-usb','-l'],text=True))
-        if len(devices)!=1 or not re.fullmatch(r'/dev/bus/usb/\d+/\d+',devices[0]):
-            print('Connect only QIDI glasses with USB debugging enabled');return 2
-        run=BASE/('live-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(2))
-        run.mkdir(mode=0o700)
         token=secrets.token_hex(24)
-        atomic_json(run/'config.json',{'port':args.port,'token':token})
-        cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run)]
-        if any(re.search(r'\s',p) for p in cmd): raise RuntimeError('Paths must not contain spaces')
-        print('USB:',devices[0],'\nReport:',run,flush=True)
-        proc=subprocess.Popen(['termux-usb','-r','-e',' '.join(cmd),devices[0]])
-        printed=0;announced=False;end=time.monotonic()+100
+        announced=False
         url=f'http://127.0.0.1:{args.port}/#{token}'
-        try:
-            while True:
-                logfile=run/'live.log'
-                if logfile.exists():
-                    data=logfile.read_text(errors='replace')
-                    print(data[printed:],end='',flush=True);printed=len(data)
-                if (run/'result.json').exists():
-                    return 0 if json.loads((run/'result.json').read_text())['ok'] else 1
-                if not announced and (run/'ready.json').exists():
-                    announced=True
-                    print('\nOPEN THIS LOCAL URL (private session):\n'+url+'\nStop with browser button or Ctrl+C.\n',flush=True)
-                    if args.open:
-                        try: subprocess.Popen(['termux-open-url',url])
-                        except OSError: print('Open the URL manually.',flush=True)
-                if not announced and time.monotonic()>end:
-                    print('Startup timed out; check USB permission.');return 2
-                time.sleep(.25)
-        except KeyboardInterrupt:
-            print('\nStopping Live...',flush=True)
-            return 0
-        finally:
-            (run/'stop').touch()
-            # Keep the client lock until the worker finishes its active USB request.
-            deadline=time.monotonic()+75
-            while not (run/'result.json').exists() and time.monotonic()<deadline:
-                time.sleep(.25)
-            if not (run/'result.json').exists():
-                print('Worker not confirmed stopped; unplug glasses before restarting.')
-            # Token is only useful for this live session.
-            (run/'config.json').unlink(missing_ok=True)
+        for attempt in range(6):
+            run=None
+            try:
+                # Re-enumerate USB after every confirmed disconnection.
+                deadline=time.monotonic()+30
+                while True:
+                    devices=json.loads(subprocess.check_output(['termux-usb','-l'],text=True,timeout=8))
+                    if len(devices)==1 and re.fullmatch(r'/dev/bus/usb/\d+/\d+',devices[0]): break
+                    if time.monotonic()>=deadline:
+                        print('Connect only QIDI glasses with USB debugging enabled');return 2
+                    time.sleep(2)
+                run=BASE/('live-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(2))
+                run.mkdir(mode=0o700)
+                atomic_json(run/'config.json',{'port':args.port,'token':token})
+                cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run)]
+                if any(re.search(r'\s',p) for p in cmd): raise RuntimeError('Paths must not contain spaces')
+                print(f'USB attempt {attempt+1}:',devices[0],'\nReport:',run,flush=True)
+                subprocess.Popen(['termux-usb','-r','-e',' '.join(cmd),devices[0]])
+                printed=0;ready=False;end=time.monotonic()+100
+                while True:
+                    logfile=run/'live.log'
+                    if logfile.exists():
+                        data=logfile.read_text(errors='replace')
+                        print(data[printed:],end='',flush=True);printed=len(data)
+                    if (run/'result.json').exists():
+                        result=json.loads((run/'result.json').read_text())
+                        break
+                    if not ready and (run/'ready.json').exists():
+                        ready=True
+                        if not announced:
+                            announced=True
+                            print('\nOPEN THIS LOCAL URL (private session):\n'+url+'\nStop with browser button or Ctrl+C.\n',flush=True)
+                            if args.open:
+                                try: subprocess.Popen(['termux-open-url',url])
+                                except OSError: print('Open the URL manually.',flush=True)
+                        else:
+                            print('USB RECONNECTED; browser URL unchanged',flush=True)
+                    if not ready and time.monotonic()>end:
+                        print('Startup timed out; check USB permission.');return 2
+                    time.sleep(.25)
+                if result['ok']: return 0
+                if not result.get('retry'): return 1
+            except KeyboardInterrupt:
+                print('\nStopping Live...',flush=True)
+                return 0
+            finally:
+                if run is not None:
+                    (run/'stop').touch()
+                    end=time.monotonic()+75
+                    while not (run/'result.json').exists() and time.monotonic()<end:
+                        time.sleep(.25)
+                    if not (run/'result.json').exists():
+                        print('Worker not confirmed stopped; unplug glasses before restarting.')
+                    (run/'config.json').unlink(missing_ok=True)
+            if attempt<5:
+                print('USB DISCONNECTED; retrying with fresh USB permission. Input is not replayed.',flush=True)
+                try: time.sleep(3)
+                except KeyboardInterrupt: return 0
+        print('Reconnect limit reached. Restart Live manually.',flush=True)
+        return 1
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
