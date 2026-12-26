@@ -1,4 +1,4 @@
-# QIDI Frankenstein v1.4
+# QIDI Frankenstein v1.5
 
 Research client for QIDI VIDA MER-A1 on Android/Termux. No root required. Normal modes are read-only with respect to device files.
 
@@ -96,3 +96,13 @@ python ~/frankenstein/qidi_frankenstein.py --mode apks
 ```
 
 The local run contains qidi-apks.zip and apk-export.json after successful validation. Large archives are read using standard MTP GetPartialObject in 1 MiB chunks; incomplete copies remain .part and are not automatically resumed. Do not commit or publicly distribute manufacturer APKs or credentials. Start analysis with the manifest. New features await compilation and physical-device validation.
+
+## Faster APK uploads (v1.5)
+
+`put` now skips the storage-capacity query and never performs a recursive traversal. If advertised, GetObjectPropList (0x9805) requests only ObjectFileName for direct children of root, then validates the Download directory using GetObjectInfo. The destination directory is checked for a name collision using the same bulk filename query. A clean unsupported/error response or an invalid property-list payload falls back to individual queries; USB disconnects still abort the run. Individual root lookup stops at an exact Download match, and destination collision checks are not truncated by the tree object limit. The new file name retains a sanitized source stem and a fresh 96-bit random suffix. Read-back verification remains mandatory.
+
+```sh
+python ~/frankenstein/qidi_frankenstein.py --mode put --source ~/frankenstein-explorer.apk --confirm-write --delay 3
+```
+
+If bulk lookup disconnects the device, reconnect and repeat with `--no-bulk-lookup` after the previous worker has stopped. Object handles are resolved in each session, never reused across connections. No default delay change. The new lookup strategy is not yet validated on hardware.
