@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB probe 0.1: USB discovery and standard CNXN handshake only."""
+"""Frankenstein ADB 0.2: local USB authentication and bounded diagnostics."""
 import argparse
+import base64
+import hashlib
+import shutil
+import zlib
 import datetime as dt
 import fcntl
 import json
@@ -52,40 +56,113 @@ def read_exact(handle,endpoint,n,timeout=5000):
         result.extend(handle.bulkRead(endpoint,n-len(result),timeout=remaining))
     return bytes(result)
 
-def probe(handle,ep_in,ep_out,max_packet,log):
-    data=b'host::\0'
-    header=packet(b'CNXN',VERSION,MAX_DATA,data)
-    log('TX CNXN header (24 bytes)')
-    if handle.bulkWrite(ep_out,header,timeout=3000)!=len(header):
-        raise RuntimeError('Short header write')
-    log('TX CNXN payload ('+str(len(data))+' bytes)')
-    if handle.bulkWrite(ep_out,data,timeout=3000)!=len(data):
-        raise RuntimeError('Short payload write')
-    if len(data)%max_packet==0:
-        handle.bulkWrite(ep_out,b'',timeout=3000)
-    log('WAITING FOR ADB RESPONSE')
-    raw=read_exact(handle,ep_in,24)
-    cmd,a0,a1,n,checksum,magic=HEADER.unpack(raw)
-    if magic!=cmd^0xffffffff or n>MAX_DATA:
-        raise RuntimeError('Invalid ADB response header')
-    name=cmd.to_bytes(4,'little')
-    log(f'RX {name!r} arg0={a0:#x} arg1={a1:#x} length={n}')
-    data=read_exact(handle,ep_in,n) if n else b''
-    # Host requested legacy checksum mode. Modern devices may send zero
-    # before version negotiation; do not claim verified if checksum omitted.
-    if checksum and checksum!=(sum(data)&0xffffffff):
-        raise RuntimeError('ADB checksum mismatch')
-    if name==b'AUTH' and a0==1 and a1==0 and n==20:
-        log('AUTH TOKEN RECEIVED: ADB responds, authorization required.')
-        return 'AUTH_REQUIRED'
-    if name==b'CNXN':
-        log('CNXN RECEIVED: ADB handshake accepted. No services opened.')
+class Transport:
+    def __init__(self,handle,ep_in,ep_out,max_packet,log):
+        self.h=handle
+        self.ep_in=ep_in
+        self.ep_out=ep_out
+        self.max_packet=max_packet
+        self.log=log
+        self.remote_max=MAX_DATA
+    def send(self,name,a0=0,a1=0,data=b''):
+        if len(data)>self.remote_max: raise RuntimeError('Outgoing payload too large')
+        self.log(f'TX {name.decode()} arg0={a0} arg1={a1} length={len(data)}')
+        header=packet(name,a0,a1,data)
+        if self.h.bulkWrite(self.ep_out,header,timeout=3000)!=len(header):
+            raise RuntimeError('Short ADB header write')
+        if data:
+            if self.h.bulkWrite(self.ep_out,data,timeout=3000)!=len(data):
+                raise RuntimeError('Short ADB payload write')
+            if len(data)%self.max_packet==0:
+                self.h.bulkWrite(self.ep_out,b'',timeout=3000)
+    def receive(self,timeout=5000,verbose=True):
+        raw=read_exact(self.h,self.ep_in,24,timeout)
+        cmd,a0,a1,n,checksum,magic=HEADER.unpack(raw)
+        if magic!=(cmd^0xffffffff) or n>MAX_DATA:
+            raise RuntimeError('Invalid ADB response header')
+        name=cmd.to_bytes(4,'little')
+        if verbose: self.log(f'RX {name!r} arg0={a0:#x} arg1={a1:#x} length={n}')
+        data=read_exact(self.h,self.ep_in,n) if n else b''
+        if checksum!=(sum(data)&0xffffffff):
+            raise RuntimeError('ADB checksum mismatch')
+        return name,a0,a1,data
+    def connect(self,mode):
+        self.send(b'CNXN',VERSION,MAX_DATA,b'host::\0')
+        name,a0,a1,data=self.receive()
+        if name==b'AUTH':
+            if (a0,a1,len(data))!=(1,0,20): raise RuntimeError('Unexpected AUTH challenge')
+            self.log('AUTH TOKEN RECEIVED')
+            if mode=='probe': return 'AUTH_REQUIRED'
+            key=Path.home()/'.android'/'adbkey'
+            if not key.is_file(): raise RuntimeError('Missing ~/.android/adbkey; run adb start-server and stop it first')
+            if not shutil.which('openssl'): raise RuntimeError('Install openssl-tool')
+            signature=subprocess.run(['openssl','pkeyutl','-sign','-inkey',str(key),'-pkeyopt','rsa_padding_mode:pkcs1','-pkeyopt','digest:sha1'],input=data,capture_output=True,check=True,timeout=10).stdout
+            if len(signature)!=256: raise RuntimeError('Expected RSA-2048 signature')
+            self.send(b'AUTH',2,0,signature)
+            name,a0,a1,data=self.receive()
+            if name==b'AUTH':
+                if (a0,a1,len(data))!=(1,0,20): raise RuntimeError('Unexpected second AUTH challenge')
+                # Derive the ADB-format public key from the existing private key.
+                # This avoids sending a stale or unrelated adbkey.pub.
+                pub=subprocess.run(['adb','pubkey',str(key)],capture_output=True,check=True,timeout=10).stdout.strip()
+                encoded=pub.split()[0]
+                raw=base64.b64decode(encoded,validate=True)
+                if len(raw)!=524 or struct.unpack_from('<I',raw)[0]!=64:
+                    raise RuntimeError('Unexpected ADB RSA public key format')
+                fingerprint=':'.join(f'{v:02X}' for v in hashlib.md5(raw).digest())
+                self.log('CONFIRM Allow USB debugging ON GLASSES. Fingerprint: '+fingerprint)
+                self.send(b'AUTH',3,0,pub+b'\0')
+                name,a0,a1,data=self.receive(timeout=60000)
+        if name==b'STLS': return 'TLS_REQUIRED'
+        if name!=b'CNXN': raise RuntimeError('Authorization not completed: '+repr(name))
+        if a0<VERSION or not a1: raise RuntimeError('Invalid CNXN negotiation')
+        self.remote_max=min(a1,MAX_DATA)
+        self.log('ADB CONNECTED; max payload '+str(self.remote_max))
         return 'CONNECTED'
-    if name==b'STLS':
-        log('STLS RECEIVED: TLS requested; not implemented by this probe.')
-        return 'TLS_REQUIRED'
-    log('Unexpected response; no further requests sent.')
-    return 'UNEXPECTED_RESPONSE'
+    def read_service(self,destination,limit):
+        # A single local stream; no arbitrary commands accepted by the CLI.
+        local=1
+        self.send(b'OPEN',local,0,destination+b'\0')
+        name,remote,target,data=self.receive()
+        if name!=b'OKAY' or target!=local or not remote or data:
+            raise RuntimeError('Service rejected: '+repr(name))
+        result=bytearray()
+        end=time.monotonic()+60
+        try:
+            while time.monotonic()<end:
+                name,a0,a1,data=self.receive(timeout=10000,verbose=False)
+                if (a0,a1)!=(remote,local): raise RuntimeError('Unexpected stream ID')
+                if name==b'WRTE':
+                    if len(result)+len(data)>limit: raise RuntimeError('Service output limit exceeded')
+                    result.extend(data)
+                    self.send(b'OKAY',local,remote)
+                elif name==b'CLSE':
+                    self.send(b'CLSE',local,remote)
+                    self.log(f'SERVICE COMPLETE: {len(result)} bytes')
+                    return bytes(result)
+                else: raise RuntimeError('Unexpected stream packet: '+repr(name))
+            raise TimeoutError('Service deadline exceeded')
+        except Exception:
+            # Abort without attempting to reuse an uncertain transport.
+            raise
+
+def validate_png(data):
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'): raise RuntimeError('Not a PNG screenshot')
+    p=8; first=True
+    while p+12<=len(data):
+        n=struct.unpack_from('>I',data,p)[0]
+        if n>len(data)-p-12: raise RuntimeError('Truncated PNG')
+        kind=data[p+4:p+8]; body=data[p+8:p+8+n]
+        if zlib.crc32(kind+body)&0xffffffff!=struct.unpack_from('>I',data,p+8+n)[0]:
+            raise RuntimeError('PNG CRC mismatch')
+        if first:
+            if kind!=b'IHDR' or n!=13: raise RuntimeError('Missing PNG header')
+            w,h=struct.unpack_from('>II',body)
+            if not 0<w<=8192 or not 0<h<=8192: raise RuntimeError('Unexpected screenshot dimensions')
+            first=False
+        p+=12+n
+        if kind==b'IEND' and n==0 and p==len(data): return w,h
+    raise RuntimeError('Incomplete PNG')
 
 def worker(args):
     run=Path(args.run)
@@ -111,7 +188,23 @@ def worker(args):
             handle.claimInterface(number)
             claimed=True
             log('ADB INTERFACE CLAIMED')
-            result=probe(handle,ep_in,ep_out,max_packet,log)
+            t=Transport(handle,ep_in,ep_out,max_packet,log)
+            state=t.connect(args.mode)
+            if state!='CONNECTED' or args.mode=='probe':
+                result=state
+            else:
+                if args.mode in ('id','screen'):
+                    data=t.read_service(b'shell:id',4096)
+                    value=data.decode('utf-8','replace').strip()
+                    if not value.startswith('uid='): raise RuntimeError('Unexpected id result')
+                    log('ANDROID: '+value)
+                if args.mode=='screen':
+                    data=t.read_service(b'exec:screencap -p',16*1024*1024)
+                    w,h=validate_png(data)
+                    dest=run/'screen.png'
+                    dest.write_bytes(data)
+                    log(f'SCREENSHOT SAVED: {w}x{h} {dest}')
+                result='OK'
         except (Exception,KeyboardInterrupt) as e:
             log('ERROR '+type(e).__name__+': '+str(e))
         finally:
@@ -124,9 +217,9 @@ def worker(args):
                     except Exception as e: log('CLEANUP '+label+' '+repr(e))
             log('RESULT: '+result)
             atomic_json(run/'result.json',{'result':result})
-    return 0 if result in ('AUTH_REQUIRED','CONNECTED','TLS_REQUIRED') else 1
+    return 0 if result in ('AUTH_REQUIRED','CONNECTED','TLS_REQUIRED','OK') else 1
 
-def launch():
+def launch(args):
     BASE.mkdir(mode=0o700,exist_ok=True)
     with (BASE/'client.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -139,11 +232,11 @@ def launch():
         run=BASE/('adb-'+dt.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(2))
         run.mkdir(mode=0o700)
         print('Report:',run,flush=True)
-        cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run)]
+        cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run),'--mode',args.mode]
         if any(re.search(r'\s',p) for p in cmd): raise RuntimeError('Paths must not contain spaces')
         proc=subprocess.Popen(['termux-usb','-r','-e',' '.join(cmd),devices[0]])
         printed=0
-        end=time.monotonic()+90
+        end=time.monotonic()+180
         def drain():
             nonlocal printed
             if (run/'probe.log').exists():
@@ -155,13 +248,14 @@ def launch():
                 drain()
                 result=json.loads((run/'result.json').read_text())['result']
                 print('Files:',run,flush=True)
-                return 0 if result in ('AUTH_REQUIRED','CONNECTED','TLS_REQUIRED') else 1
+                return 0 if result in ('AUTH_REQUIRED','CONNECTED','TLS_REQUIRED','OK') else 1
             time.sleep(.25)
         print('Probe timeout. Check USB permission and ensure worker stopped before retrying.')
         return 2
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--mode',choices=('probe','id','screen'),default='probe')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--run',help=argparse.SUPPRESS)
     p.add_argument('fd',type=int,nargs='?',help=argparse.SUPPRESS)
@@ -169,6 +263,6 @@ def main():
     if a.worker:
         if a.fd is None or not a.run: p.error('Missing worker arguments')
         return worker(a)
-    return launch()
+    return launch(a)
 
 if __name__=='__main__': sys.exit(main())
