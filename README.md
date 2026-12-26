@@ -136,3 +136,13 @@ python ~/frankenstein/frankenstein_adb.py --mode screen
 ```
 
 Default --mode probe remains handshake-only. The id mode opens shell:id; screen additionally uses exec:screencap -p and validates PNG chunk checksums before saving screen.png locally. Version 0.2 is not yet hardware-validated. No TLS or scrcpy support in this client. Reference: https://android.googlesource.com/platform/system/core/+/refs/tags/android-11.0.0_r20/adb/protocol.txt
+
+## Frankenstein Live 0.1 (experimental)
+
+Local browser mirror and input for the owner's MER-A1 via the direct authenticated USB ADB transport. Requires USB debugging, existing authorized RSA key, Termux:API and libusb1. The single-frame 648x648 capture/pull was confirmed on physical glasses with ADB 0.8; continuous fresh capture and input through Live are not yet hardware-tested.
+
+```sh
+git -C ~/frankenstein pull --ff-only && python -m py_compile ~/frankenstein/frankenstein_live.py && python ~/frankenstein/frankenstein_live.py --open
+```
+
+Approve USB and matching RSA fingerprint if requested. The browser opens the private session URL printed in Termux. Keep Termux running. Use Pause if automatic refresh gets in the way of tapping, Refresh for a manual frame, touch the image to tap/swipe, or use navigation buttons. PNG frames are requested sequentially with an 800 ms pause, not a video stream. Stop USB or Ctrl+C to exit. Do not run other USB clients concurrently. HTTP binds only to 127.0.0.1 and capture/input requests require a random per-session token; do not share the complete URL. Screenshots are validated in memory and not uploaded. On transport failure Live stops rather than replaying input commands; reconnect and restart if necessary. No root, APK installation or firmware changes required. Logs are in ~/qidi-research/live-*/live.log.
