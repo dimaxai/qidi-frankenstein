@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frankenstein ADB 0.11: local USB authentication and bounded diagnostics."""
+"""Frankenstein ADB 0.12: local USB authentication and bounded diagnostics."""
 import argparse
 import base64
 import hashlib
@@ -347,6 +347,14 @@ def worker(args):
                     if data.strip()!=b'FRANKENSTEIN_IDLE_OK': raise RuntimeError('Unexpected idle response')
                     log('IDLE TEST PASSED')
                 if args.mode=='chatgpt-crash': chatgpt_crash(t,run,log)
+                if args.mode=='vibrator-only':
+                    dest=run/'vibrator-only.txt'
+                    def checkpoint(data):
+                        dest.write_bytes(data)
+                    data=t.read_service(b'shell:service check vibrator',4096,checkpoint)
+                    checkpoint(data)
+                    log('VIBRATOR SERVICE: '+data.decode('utf-8','replace').strip())
+                    if not data.strip(): raise RuntimeError('Empty service response')
                 if args.mode=='vibrator-check':
                     cmd=("echo VIBRATOR; service check vibrator; "
                          "echo CHATGPT_VERSION; dumpsys package com.openai.chatgpt | grep -E 'versionName=|versionCode=|primaryCpuAbi=|secondaryCpuAbi=' | head -n 8; "
@@ -426,7 +434,7 @@ def launch(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull','idle','screen-check','chatgpt-crash','vibrator-check'),default='probe')
+    p.add_argument('--mode',choices=('probe','id','screen','screen-save','screen-pull','idle','screen-check','chatgpt-crash','vibrator-check','vibrator-only'),default='probe')
     p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--run',help=argparse.SUPPRESS)
     p.add_argument('fd',type=int,nargs='?',help=argparse.SUPPRESS)
