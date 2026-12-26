@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QIDI Frankenstein v1.4: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
+"""QIDI Frankenstein v1.5: QIDI MER-A1 MTP research client for Termux. Python 3.9+."""
 import argparse
 import ast
 from urllib.parse import urlsplit
@@ -24,12 +24,12 @@ STATE = BASE / 'session.json'
 VIDPID = (0x18d1, 0x4ee1)
 ROOT = 0xffffffff
 OK, ALREADY, NOT_OPEN, INVALID = 0x2001, 0x201e, 0x2003, 0x2009
-OPS = {0x1001:'GetDeviceInfo', 0x1002:'OpenSession', 0x1003:'CloseSession', 0x1004:'GetStorageIDs', 0x1005:'GetStorageInfo', 0x1007:'GetObjectHandles', 0x1008:'GetObjectInfo', 0x1009:'GetObject', 0x100c:'SendObjectInfo', 0x100d:'SendObject', 0x1015:'GetDevicePropValue', 0x101b:'GetPartialObject'}
+OPS = {0x1001:'GetDeviceInfo', 0x1002:'OpenSession', 0x1003:'CloseSession', 0x1004:'GetStorageIDs', 0x1005:'GetStorageInfo', 0x1007:'GetObjectHandles', 0x1008:'GetObjectInfo', 0x1009:'GetObject', 0x100c:'SendObjectInfo', 0x100d:'SendObject', 0x1015:'GetDevicePropValue', 0x101b:'GetPartialObject', 0x9805:'GetObjectPropList'}
 TARGET = 'Android/data/com.qidi.glass.global.assistant/files/'
 TARGETS = [TARGET+'KWS/config.json', TARGET+'AIUI/ivw/vtn/aiui.cfg', TARGET+'AIUI/ivw/vtn/msc.cfg', TARGET+'AIUI/ivw/vtn/vtn.ini']
 MAX_FILE = 64 * 1024
 MAX_PACKET = 16 * 1024 * 1024 + 12
-VERSION = '1.4'
+VERSION = '1.5'
 
 class ProtocolError(Exception): pass
 class MTPError(Exception):
@@ -57,6 +57,23 @@ def uint_array(data):
     n = struct.unpack_from('<I',data)[0]
     if len(data)!=4+4*n: raise ProtocolError('Invalid array length')
     return list(struct.unpack_from('<'+'I'*n,data,4))
+
+def filename_list(data):
+    # GetObjectPropList, requesting only ObjectFileName (DC07, STR).
+    if len(data)<4: raise ProtocolError('Missing property list count')
+    count=struct.unpack_from('<I',data)[0]
+    if count>10000: raise ProtocolError('Property list too large')
+    rows={}; p=4
+    for _ in range(count):
+        if p+8>len(data): raise ProtocolError('Truncated property list entry')
+        handle,prop,typ=struct.unpack_from('<IHH',data,p); p+=8
+        if prop!=0xdc07 or typ!=0xffff or handle in (0,ROOT) or handle in rows:
+            raise ProtocolError('Unexpected filename property')
+        name,p=ptp_string(data,p)
+        if not name: raise ProtocolError('Empty object filename')
+        rows[handle]=name
+    if p!=len(data): raise ProtocolError('Trailing property list bytes')
+    return rows
 
 def device_info(data):
     if len(data)<8: raise ProtocolError('DeviceInfo too short')
@@ -311,6 +328,57 @@ def backup_visitor(exp,args,budget):
             exp.partial=True; exp.log(f'BACKUP INVALID {path!r}')
     return visit
 
+def bulk_names(exp,parent):
+    # AOSP uses handle=0, depth=1 for immediate root children.
+    # Never use depth=0xffffffff or an all-object handle here.
+    return filename_list(exp.c.call(0x9805,(0 if parent==ROOT else parent,0,0xdc07,0,1)))
+
+def upload_lookup(exp,info,args,name):
+    use_bulk='0x9805' in info['operations'] and not args.no_bulk_lookup
+    if use_bulk:
+        exp.log('UPLOAD LOOKUP: root filenames in one request')
+        try:
+            rows=bulk_names(exp,ROOT)
+            matches=[h for h,n in rows.items() if n.casefold()=='download']
+            valid=[]
+            for h in matches:
+                m=object_info(exp.c.call(0x1008,(h,)))
+                if m['dir'] and m['storage']==exp.store and m['parent'] in (0,ROOT) and m['name'].casefold()=='download':
+                    m['handle']=h; valid.append(m)
+            if len(valid)!=1: raise LookupError('Download missing or ambiguous in bulk list')
+            parent=valid[0]
+            exp.log(f'UPLOAD LOOKUP: Download handle={parent["handle"]:#x}; checking destination names')
+            names=bulk_names(exp,parent['handle'])
+            if any(n.casefold()==name.casefold() for n in names.values()):
+                raise FileExistsError('Destination already exists; no upload attempted')
+            return parent
+        except (MTPError,ProtocolError,LookupError) as e:
+            # Never retry a transport error or a desynchronized transaction.
+            if not exp.c.synced: raise
+            exp.log('BULK LOOKUP UNAVAILABLE: '+str(e)+'; using individual queries')
+    exp.log('UPLOAD LOOKUP: root handles; stop at exact Download directory')
+    handles=uint_array(exp.c.call(0x1007,(exp.store,0,ROOT)))
+    parent=None; alternatives=[]
+    for h in handles:
+        try: m=object_info(exp.c.call(0x1008,(h,)))
+        except MTPError as e:
+            if e.code==INVALID: continue
+            raise
+        if not m['dir'] or m['storage']!=exp.store or m['parent'] not in (0,ROOT): continue
+        m['handle']=h
+        if m['name']=='Download':
+            parent=m; break
+        if m['name'].casefold()=='download': alternatives.append(m)
+    if parent is None:
+        if len(alternatives)!=1: raise LookupError('Download directory missing or ambiguous')
+        parent=alternatives[0]
+    exp.log(f'UPLOAD LOOKUP: Download handle={parent["handle"]:#x}; checking destination names')
+    # Unbounded by the tree --limit: do not skip collision checks.
+    for h in uint_array(exp.c.call(0x1007,(exp.store,0,parent['handle']))):
+        m=object_info(exp.c.call(0x1008,(h,)))
+        if m['name'].casefold()==name.casefold(): raise FileExistsError('Destination already exists; no upload attempted')
+    return parent
+
 def put_file(exp,args,info):
     if not args.confirm_write or not args.source: raise ValueError('put requires --source and --confirm-write')
     if not {'0x100c','0x100d'}.issubset(info['operations']): raise ProtocolError('Upload not advertised')
@@ -320,12 +388,11 @@ def put_file(exp,args,info):
     if not 0<source.stat().st_size<=1024*1024: raise ValueError('Test upload limit: 1 MiB')
     data=source.read_bytes()
     if not 0<len(data)<=1024*1024: raise ValueError('File size changed')
-    parent=exp.resolve('Download')
-    if not parent['dir']: raise LookupError('Download is not a directory')
-    name='qidi-test-'+secrets.token_hex(6)+source.suffix.lower()
-    # Never overwrite existing files; use a random new name under Download.
-    if any(m['name'].casefold()==name.casefold() for m in exp.children(parent['handle'])):
-        raise LookupError('Destination already exists')
+    stem=re.sub(r'[^A-Za-z0-9_-]+','-',source.stem).strip('-')[:48] or 'qidi-test'
+    name=stem+'-'+secrets.token_hex(12)+source.suffix.lower()
+    # Fresh random name plus an explicit collision check; never overwrite.
+    exp.log('UPLOAD SOURCE: '+source.name+' ('+str(len(data))+' bytes)')
+    parent=upload_lookup(exp,info,args,name)
     meta=bytearray(52)
     struct.pack_into('<IHHI',meta,0,exp.store,0x3000,0,len(data))
     struct.pack_into('<I',meta,38,parent['handle'])
@@ -454,8 +521,11 @@ def worker(args):
                 stores=uint_array(c.call(0x1004)); log('STORAGES '+str([hex(s) for s in stores]))
                 saved=0; partial=False; manifest=[]; budget={'left':args.budget_mib*1024*1024,'saved':0}
                 for store in (stores[:1] if args.mode=='put' else stores):
-                    d=c.call(0x1005,(store,)); cap,free=struct.unpack_from('<QQ',d,6)
-                    log(f'STORAGE {store:#x}: {cap} bytes total, {free} free')
+                    if args.mode=='put':
+                        log(f'STORAGE {store:#x}: skipping capacity query for upload')
+                    else:
+                        d=c.call(0x1005,(store,)); cap,free=struct.unpack_from('<QQ',d,6)
+                        log(f'STORAGE {store:#x}: {cap} bytes total, {free} free')
                     exp=Explorer(c,store,run,log,args.limit)
                     if args.mode in ('all','configs'):
                         for path in TARGETS:
@@ -507,6 +577,7 @@ def launcher(args):
         cmd=[sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--run',str(run),'--mode',args.mode,'--delay',str(args.delay),'--limit',str(args.limit),'--legacy-tx',str(args.legacy_tx),'--max-file-mib',str(args.max_file_mib),'--budget-mib',str(args.budget_mib)]
         if args.source: cmd+=['--source',str(Path(args.source).expanduser().resolve())]
         if args.confirm_write: cmd+=['--confirm-write']
+        if args.no_bulk_lookup: cmd+=['--no-bulk-lookup']
         if any(re.search(r'\s',part) for part in cmd): raise RuntimeError('Copy script to $HOME first (no spaces in paths)')
         proc=subprocess.Popen(['termux-usb','-r','-e',' '.join(cmd),devices[0]])
         start=time.monotonic(); printed=0; exited=None
@@ -542,6 +613,7 @@ def main():
     p.add_argument('--budget-mib',type=int,default=128)
     p.add_argument('--source',help='local .txt or .apk file for experimental put')
     p.add_argument('--confirm-write',action='store_true',help='explicitly authorize a new test file in Download')
+    p.add_argument('--no-bulk-lookup',action='store_true',help='put: use individual object queries only')
     p.add_argument('--delay',type=float,default=.7)
     p.add_argument('--limit',type=int,default=200)
     p.add_argument('--legacy-tx',type=int,default=31,help='next transaction for legacy session 1; inferred from last log')
